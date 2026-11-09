@@ -27,6 +27,7 @@
 #include "qemu/option.h"
 #include "qemu/units.h"
 #include "monitor/qdev.h"
+#include "chardev/char.h"
 #include "hw/core/boards.h"
 #include "hw/core/irq.h"
 #include "hw/core/loader.h"
@@ -77,6 +78,9 @@ struct VMAppleMachineState {
     MemoryRegion ecam_alias;
     uint64_t uuid;
     char *tablet;
+    /* The id of a chardev carrying the bridge that plays the USB host role for
+     * the installer link; see hw/vmapple/vusb.c. */
+    char *vusb_chardev;
     /*
      * Where there is no hypervisor to take the hand-off, the timer that
      * looks for it; see vmapple_handoff_poll.
@@ -176,6 +180,18 @@ static void create_bdif(VMAppleMachineState *vms, MemoryRegion *mem)
      * there through a virtio function instead. Made before BDIF so that BDIF,
      * which looks it up on first use, finds it. */
     vusb = qdev_new(TYPE_VMAPPLE_VUSB);
+    if (vms->vusb_chardev) {
+        Chardev *chr = qemu_chr_find(vms->vusb_chardev);
+
+        if (!chr) {
+            error_report("vusb-chardev: no chardev with id '%s'. Define one, "
+                         "as in -chardev socket,id=vusb0,... "
+                         "-machine vusb-chardev=vusb0",
+                         vms->vusb_chardev);
+            exit(1);
+        }
+        qdev_prop_set_chr(vusb, "chardev", chr);
+    }
     sysbus_realize_and_unref(SYS_BUS_DEVICE(vusb), &error_fatal);
 
     /* PV backdoor device */
@@ -870,6 +886,22 @@ static void vmapple_set_tablet(Object *obj, const char *value, Error **errp)
     vms->tablet = g_strdup(value);
 }
 
+static char *vmapple_get_vusb_chardev(Object *obj, Error **errp)
+{
+    VMAppleMachineState *vms = VMAPPLE_MACHINE(obj);
+
+    return g_strdup(vms->vusb_chardev);
+}
+
+static void vmapple_set_vusb_chardev(Object *obj, const char *value,
+                                     Error **errp)
+{
+    VMAppleMachineState *vms = VMAPPLE_MACHINE(obj);
+
+    g_free(vms->vusb_chardev);
+    vms->vusb_chardev = g_strdup(value);
+}
+
 static void vmapple_machine_class_init(ObjectClass *oc, const void *data)
 {
     MachineClass *mc = MACHINE_CLASS(oc);
@@ -907,6 +939,17 @@ static void vmapple_machine_class_init(ObjectClass *oc, const void *data)
                                           "usb-vmapple-tablet (default), "
                                           "or another USB device such as "
                                           "usb-tablet");
+
+    /* The chardev id cannot be a qdev link property on the device, because
+     * -global cannot set link properties and the device is made by the machine;
+     * naming it on the machine is what makes it settable from the command line. */
+    object_class_property_add_str(oc, "vusb-chardev",
+                                  vmapple_get_vusb_chardev,
+                                  vmapple_set_vusb_chardev);
+    object_class_property_set_description(oc, "vusb-chardev",
+                                         "Id of a chardev connected to a process "
+                                         "playing the USB host role on the "
+                                         "installer link, for restoring a guest");
 }
 
 static void vmapple_instance_init(Object *obj)

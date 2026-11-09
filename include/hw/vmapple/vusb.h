@@ -7,8 +7,28 @@
 #ifndef HW_VMAPPLE_VUSB_H
 #define HW_VMAPPLE_VUSB_H
 
+#include "chardev/char-fe.h"
 #include "hw/core/sysbus.h"
 #include "qemu/queue.h"
+
+/*
+ * The link to whatever plays the USB host role, over a chardev. This is what
+ * keeps QEMU's GPL device model and Apple's restore stack (usbmuxd,
+ * idevicerestore, libimobiledevice) in separate processes: neither their
+ * licensing nor their bug-for-bug behaviour ends up inside the emulator.
+ *
+ * A frame is an 8-byte header, little-endian, then its payload:
+ *   u8 kind, u8 subtype, u16 endpoint, u32 length, payload[length]
+ * The kinds carry the same messages the guest-facing front-ends do, so a bridge
+ * cannot tell whether BDIF or the kernel's virtio function is the live one.
+ */
+#define VUSB_FRAME_REQ   1 /* bridge -> QEMU: subtype is one of VUSB_MSG_* */
+#define VUSB_FRAME_RSP   2 /* QEMU -> bridge: subtype is one of VUSB_MSG_* */
+#define VUSB_FRAME_STATE 3 /* QEMU -> bridge: subtype 1 online, 0 offline;
+                            * payload, when present, is the u32 session counter */
+#define VUSB_FRAME_HDR 8
+#define VUSB_FRAME_MAX (64 * 1024) /* the most a single message may carry; a
+                                    * restore's data chunks are far smaller */
 
 #define TYPE_VMAPPLE_VUSB "vmapple-vusb"
 OBJECT_DECLARE_SIMPLE_TYPE(VMAppleVUSBState, VMAPPLE_VUSB)
@@ -77,6 +97,12 @@ struct VMAppleVUSBState {
     /* Bumped on every connect and disconnect: a host-side transfer that was
      * started before a session bump belongs to a guest that is gone. */
     uint32_t session;
+
+    /* The bridge link, when the machine was started with one. Messages cross it
+     * in both directions as they are produced; see vusb.c. */
+    CharFrontend chr;
+    /* Bytes from the bridge that do not yet form a whole frame. */
+    GByteArray *rx;
 };
 
 /* A front-end: one of the two transports above, as registered with the engine. */
@@ -129,6 +155,10 @@ void vusb_put_response(VMAppleVUSBState *d, uint8_t type, uint8_t ep,
  * waiting, and an empty payload (the end of an OUT transfer, a control status
  * stage, a reset done) also returns 0 with *type set. */
 uint32_t vusb_next_response(VMAppleVUSBState *d, uint8_t ep, uint8_t *type,
-                            uint8_t *buf, uint32_t room);
+                            uint8_t *resp_ep, uint8_t *buf, uint32_t room);
+
+/* How many requests are waiting to reach the guest: a link uses this to stop
+ * reading from its bridge before the ring overflows. */
+int vusb_request_count(VMAppleVUSBState *d);
 
 #endif /* HW_VMAPPLE_VUSB_H */

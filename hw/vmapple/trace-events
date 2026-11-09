@@ -24,3 +24,5 @@ bdif_vblk_read(const char *dev, uint64_t addr, uint64_t offset, uint32_t len, in
 vmapple_vusb_online(uint32_t session, const char *state) "session=%u guest %s the bus"
 vmapple_vusb_request(uint32_t type, uint32_t ep, uint32_t len) "request type=%u ep=0x%x len=%u"
 vmapple_vusb_response(uint32_t type, uint32_t ep, uint32_t len) "response type=%u ep=0x%x len=%u"
+vmapple_vusb_link_frame(uint32_t kind, uint32_t subtype, uint32_t ep, uint32_t len) "link frame kind=%u subtype=%u ep=0x%x len=%u"
+vmapple_vusb_link_event(int event) "link event %d"

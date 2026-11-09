@@ -11,9 +11,13 @@
 
 #include "qemu/osdep.h"
 #include "qemu/main-loop.h"
+#include "qemu/bswap.h"
 #include "qemu/error-report.h"
 #include "trace.h"
+#include "chardev/char-fe.h"
 #include "hw/vmapple/vusb.h"
+#include "hw/core/qdev-properties.h"
+#include "hw/core/qdev-properties-system.h"
 #include "hw/core/sysbus.h"
 #include "qapi/error.h"
 
@@ -24,6 +28,11 @@ static void vusb_msg_free(gpointer p)
     g_free(m->data);
     g_free(m);
 }
+
+/* The bridge link, defined below with the rest of that side. */
+static void vusb_link_send(VMAppleVUSBState *d, uint8_t kind, uint8_t subtype,
+                           uint16_t ep, const uint8_t *payload, uint32_t len);
+static void vusb_link_drain(VMAppleVUSBState *d);
 
 VMAppleVUSBState *vusb_find(void)
 {
@@ -63,6 +72,16 @@ void vusb_set_online(VMAppleVUSBState *d, bool on)
     vusb_drop_queue(&d->responses);
 
     trace_vmapple_vusb_online(d->session, on ? "went on" : "went off");
+
+    /* Tell the bridge: a boot stage has taken or released the port, and its
+     * session number says which transfers it owns. */
+    if (qemu_chr_fe_backend_connected(&d->chr)) {
+        uint8_t session[4];
+
+        stl_le_p(session, d->session);
+        vusb_link_send(d, VUSB_FRAME_STATE, on ? 1 : 0, 0, session,
+                       sizeof session);
+    }
 }
 
 bool vusb_queue_request(VMAppleVUSBState *d, uint8_t type, uint8_t ep,
@@ -137,10 +156,14 @@ void vusb_put_response(VMAppleVUSBState *d, uint8_t type, uint8_t ep,
     g_queue_push_tail(&d->responses, m);
 
     trace_vmapple_vusb_response(type, ep, len);
+
+    if (qemu_chr_fe_backend_connected(&d->chr)) {
+        vusb_link_drain(d);
+    }
 }
 
 uint32_t vusb_next_response(VMAppleVUSBState *d, uint8_t ep, uint8_t *type,
-                            uint8_t *buf, uint32_t room)
+                            uint8_t *resp_ep, uint8_t *buf, uint32_t room)
 {
     GList *it;
 
@@ -163,6 +186,9 @@ uint32_t vusb_next_response(VMAppleVUSBState *d, uint8_t ep, uint8_t *type,
         if (type) {
             *type = m->type;
         }
+        if (resp_ep) {
+            *resp_ep = m->ep;
+        }
         g_queue_delete_link(&d->responses, it);
         vusb_msg_free(m);
         return n;
@@ -170,12 +196,146 @@ uint32_t vusb_next_response(VMAppleVUSBState *d, uint8_t ep, uint8_t *type,
     return 0;
 }
 
+int vusb_request_count(VMAppleVUSBState *d)
+{
+    assert(bql_locked());
+
+    return g_queue_get_length(&d->requests);
+}
+
+/* ---- the link to whatever plays the USB host role --------------------
+ *
+ * A restore needs usbmuxd, idevicerestore and libimobiledevice - Apple's own
+ * stack, its licensing and its quirks. None of that belongs inside a GPL
+ * device model, so the host side of this port lives in another process reached
+ * over a chardev, and QEMU only sees frames of the kind described in the
+ * header. The same messages move either way, so the bridge cannot tell whether
+ * BDIF or the kernel's virtio function carries them.
+ */
+
+static void vusb_link_send(VMAppleVUSBState *d, uint8_t kind, uint8_t subtype,
+                           uint16_t ep, const uint8_t *payload, uint32_t len)
+{
+    uint8_t hdr[VUSB_FRAME_HDR] = { kind, subtype };
+
+    if (!qemu_chr_fe_backend_connected(&d->chr)) {
+        return;
+    }
+
+    stw_le_p(hdr + 2, ep);
+    stl_le_p(hdr + 4, len);
+    qemu_chr_fe_write_all(&d->chr, hdr, sizeof hdr);
+    if (len) {
+        qemu_chr_fe_write_all(&d->chr, payload, len);
+    }
+
+    trace_vmapple_vusb_link_frame(kind, subtype, ep, len);
+}
+
+/* Everything the guest has answered, oldest first. The queue is drained rather
+ * than each response being handed over as it is made, so there is one consumer
+ * of a response whichever way this grows. */
+static void vusb_link_drain(VMAppleVUSBState *d)
+{
+    g_autofree uint8_t *buf = g_malloc(VUSB_FRAME_MAX);
+
+    for (;;) {
+        uint8_t type = 0, ep = 0;
+        uint32_t n;
+
+        /* Types are 1..5, so an untouched type means the queue ran dry. An
+         * empty payload (the end of an OUT transfer, a status stage, a reset
+         * done) is still a message the bridge has to see. */
+        n = vusb_next_response(d, 0xff, &type, &ep, buf, VUSB_FRAME_MAX);
+        if (!type) {
+            return;
+        }
+        vusb_link_send(d, VUSB_FRAME_RSP, type, ep, buf, n);
+    }
+}
+
+static void vusb_link_frame(VMAppleVUSBState *d, uint8_t kind, uint8_t subtype,
+                            uint16_t ep, const uint8_t *payload, uint32_t len)
+{
+    if (kind != VUSB_FRAME_REQ) {
+        error_report("vmapple-vusb: the bridge sent frame kind %u, which is "
+                     "only ever sent by QEMU", kind);
+        return;
+    }
+
+    if (!vusb_queue_request(d, subtype, ep, payload, len)) {
+        warn_report("vmapple-vusb: cannot post a %u byte request of type %u on "
+                    "endpoint 0x%x: nobody is on the bus or the ring is full",
+                    len, subtype, ep);
+    }
+}
+
+static void vusb_link_read(void *opaque, const uint8_t *buf, int size)
+{
+    VMAppleVUSBState *d = opaque;
+
+    g_byte_array_append(d->rx, buf, size);
+
+    for (;;) {
+        const uint8_t *p = d->rx->data;
+        uint32_t len;
+
+        if (d->rx->len < VUSB_FRAME_HDR) {
+            return;
+        }
+        len = ldl_le_p(p + 4);
+        if (len > VUSB_FRAME_MAX) {
+            error_report("vmapple-vusb: the bridge announced a %u byte "
+                         "message, the most is %d; abandoning that link", len,
+                         VUSB_FRAME_MAX);
+            g_byte_array_set_size(d->rx, 0);
+            return;
+        }
+        if (d->rx->len < VUSB_FRAME_HDR + len) {
+            return; /* payload still arriving */
+        }
+
+        vusb_link_frame(d, p[0], p[1], lduw_le_p(p + 2), p + VUSB_FRAME_HDR,
+                        len);
+        g_byte_array_remove_range(d->rx, 0, VUSB_FRAME_HDR + len);
+    }
+}
+
+static int vusb_link_can_read(void *opaque)
+{
+    /* A bridge that outruns the guest by the whole ring has lost the plot
+     * already: a restore is a ping-pong, and usbmuxd's own window bounds what
+     * is in flight. Say so through vusb_queue_request rather than stalling. */
+    return 4096;
+}
+
+static void vusb_link_event(void *opaque, QEMUChrEvent event)
+{
+    trace_vmapple_vusb_link_event(event);
+}
+
+static void vusb_realize(DeviceState *dev, Error **errp)
+{
+    VMAppleVUSBState *d = VMAPPLE_VUSB(dev);
+
+    if (d->chr.chr) {
+        qemu_chr_fe_set_handlers(&d->chr, vusb_link_can_read, vusb_link_read,
+                                 vusb_link_event, NULL, d, NULL, true);
+    }
+}
+
+static const Property vusb_properties[] = {
+    /* The bridge that plays the USB host role. */
+    DEFINE_PROP_CHR("chardev", VMAppleVUSBState, chr),
+};
+
 static void vusb_instance_init(Object *obj)
 {
     VMAppleVUSBState *d = VMAPPLE_VUSB(obj);
 
     g_queue_init(&d->requests);
     g_queue_init(&d->responses);
+    d->rx = g_byte_array_new();
 }
 
 static void vusb_class_init(ObjectClass *klass, const void *data)
@@ -183,6 +343,8 @@ static void vusb_class_init(ObjectClass *klass, const void *data)
     DeviceClass *dc = DEVICE_CLASS(klass);
 
     dc->desc = "VMApple USB device port (the installer link)";
+    dc->realize = vusb_realize;
+    device_class_set_props(dc, vusb_properties);
     /* The machine makes one; it has no MMIO and no interrupt line of its own, so
      * there is nowhere to plug one by hand. */
     dc->user_creatable = false;
