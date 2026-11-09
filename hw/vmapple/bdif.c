@@ -12,6 +12,8 @@
 #include "qemu/osdep.h"
 #include "qemu/units.h"
 #include "qemu/log.h"
+#include "qemu/error-report.h"
+#include "qemu/bswap.h"
 #include "qemu/module.h"
 #include "trace.h"
 #include "hw/vmapple/vmapple.h"
@@ -20,6 +22,7 @@
 #include "qapi/error.h"
 #include "system/block-backend.h"
 #include "system/dma.h"
+#include "hw/vmapple/vusb.h"
 
 OBJECT_DECLARE_SIMPLE_TYPE(VMAppleBdifState, VMAPPLE_BDIF)
 
@@ -29,6 +32,20 @@ struct VMAppleBdifState {
     BlockBackend *aux;
     BlockBackend *root;
     MemoryRegion mmio;
+
+    /* Channel 0x00100000, the USB device port, when this machine has one. Looked
+     * up on first use: a -device on the command line does not exist yet when
+     * the machine is realized. */
+    VMAppleVUSBState *vusb;
+    VMAppleVUSBFrontend frontend;
+    /* Which queue a REG_CMD write refers to, and the interrupt the guest asked
+     * for. Two submissions in flight at most, one per queue. */
+    uint32_t usb_qsel, usb_irq;
+    struct VMAppleBdifUSBQueue {
+        /* A chain the guest submitted whose transfer has not completed. */
+        uint64_t pending;
+        bool done;
+    } usb_q[2];
 };
 
 #define VMAPPLE_BDIF_SIZE   0x00200000
@@ -46,9 +63,19 @@ struct VMAppleBdifState {
 #define REG_BUSY            0x10
 #define REG_BUSY_READY        BIT(0)
 #define REG_UNK2            0x400
+#define REG_IRQ             0x404
 #define REG_CMD             0x408
+#define REG_QSEL            0x410
 #define REG_NEXT_DEVICE     0x420
 #define REG_UNK3            0x434
+
+/* A submission on the USB channel is a chain of up to five of these: {addr, len,
+ * 1, flags} where bit 0 says another descriptor follows and bit 1 says the
+ * device writes that buffer. */
+#define VUSB_CHAIN_MAX          5
+#define VUSB_DESC_SIZE          16
+#define VUSB_DESC_FLAG_NEXT     BIT(0)
+#define VUSB_DESC_FLAG_DEV_WR   BIT(1)
 
 typedef struct VblkSector {
     uint32_t pad;
@@ -75,10 +102,229 @@ typedef struct VblkReq {
 #define VBLK_RET_SUCCESS  0
 #define VBLK_RET_FAILED   1
 
+/*
+ * Channel 0x00100000: the USB device port, device type 0x1a01. The boot ROM
+ * (AVPBooter, then iBoot) runs the installer link through here; once the guest's
+ * kernel has its own driver for the port, that driver uses the virtio function
+ * instead and this channel goes quiet. Two queues: 0 carries what QEMU has for
+ * the guest, 1 the guest's answers.
+ */
+
+typedef struct VusbDesc {
+    uint64_t addr;
+    uint32_t len;
+    uint16_t one;
+    uint16_t flags;
+} QEMU_PACKED VusbDesc;
+
+static VMAppleVUSBState *bdif_usb_get(VMAppleBdifState *s)
+{
+    if (!s->vusb) {
+        s->vusb = vusb_find();
+        if (s->vusb) {
+            vusb_attach_frontend(s->vusb, &s->frontend);
+        }
+    }
+    return s->vusb;
+}
+
+/* Walk a submitted chain, copying to (where the device writes) or from its
+ * buffers, and report through room how much the chain offers in that direction.
+ * Returns how many bytes were copied. */
+static uint32_t bdif_usb_walk(VMAppleBdifState *s, uint64_t chain,
+                              bool device_writes, uint8_t *buf, uint32_t len,
+                              uint32_t *room)
+{
+    uint32_t done = 0, total = 0;
+    int i;
+
+    for (i = 0; i < VUSB_CHAIN_MAX; i++) {
+        VusbDesc dsc;
+        uint64_t addr;
+        uint32_t dlen;
+        uint16_t flags;
+
+        if (dma_memory_read(&address_space_memory,
+                            chain + (uint64_t)VUSB_DESC_SIZE * i,
+                            &dsc, sizeof(dsc), MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
+            break;
+        }
+        addr = le64_to_cpu(dsc.addr);
+        dlen = le32_to_cpu(dsc.len);
+        flags = le16_to_cpu(dsc.flags);
+
+        if (!!(flags & VUSB_DESC_FLAG_DEV_WR) == device_writes) {
+            uint32_t n = MIN(dlen, len - done);
+
+            total += dlen;
+            if (n && buf) {
+                MemTxResult r;
+
+                if (device_writes) {
+                    r = address_space_write(&address_space_memory, addr,
+                                            MEMTXATTRS_UNSPECIFIED,
+                                            buf + done, n);
+                } else {
+                    r = dma_memory_read(&address_space_memory, addr, buf + done,
+                                        n, MEMTXATTRS_UNSPECIFIED);
+                }
+                if (r != MEMTX_OK) {
+                    break;
+                }
+                done += n;
+            }
+        }
+        if (!(flags & VUSB_DESC_FLAG_NEXT)) {
+            break;
+        }
+    }
+
+    if (room) {
+        *room = total;
+    }
+    return done;
+}
+
+/* Queue 0 has a buffer from the guest and QEMU has a request for it: fill it. */
+static void bdif_usb_deliver(VMAppleVUSBState *d, void *opaque)
+{
+    VMAppleBdifState *s = opaque;
+    struct VMAppleBdifUSBQueue *q = &s->usb_q[0];
+    const VMAppleVUSBMsg *m;
+    g_autofree uint8_t *msg = NULL;
+    uint32_t room = 0, msg_len, len_le;
+
+    /* The boot ROM owns the port between enabling this channel and handing it to
+     * its kernel driver. A buffer posted by a front-end that no longer owns the
+     * port is memory the other side owns now. */
+    if (!d->rom_frontend_on || !q->pending || q->done) {
+        return;
+    }
+
+    m = vusb_peek_request(d);
+    if (!m) {
+        return;
+    }
+
+    /* A request is a six-byte header, {u32 len, u8 endpoint, u8 type}, and then
+     * the payload. */
+    msg_len = 6 + (m->data ? m->len : 0);
+    msg = g_malloc(msg_len);
+    len_le = cpu_to_le32(m->len);
+    memcpy(msg, &len_le, sizeof(len_le));
+    msg[4] = m->ep;
+    msg[5] = m->type;
+    if (m->data) {
+        memcpy(msg + 6, m->data, m->len);
+    }
+
+    bdif_usb_walk(s, q->pending, true, msg, msg_len, &room);
+    if (room < msg_len) {
+        /* The guest sizes its buffers for the largest transfer it will take, so
+         * a request that does not fit is a bug worth shouting about rather than
+         * quietly cutting down. */
+        warn_report("bdif usb: request ep 0x%x len %u does not fit a %u byte "
+                    "buffer", m->ep, m->len, room);
+    }
+    vusb_drop_request(d);
+    q->done = true;
+    q->pending = 0;
+}
+
+static uint64_t bdif_usb_read(VMAppleBdifState *s, uint64_t reg)
+{
+    switch (reg) {
+    case REG_STATUS:
+        return REG_STATUS_ACTIVE;
+    case REG_CFG:
+        return VMAPPLE_VUSB_DEVICE_TYPE;
+    case REG_UNK1:
+        return 0x420;
+    case REG_BUSY:
+        if (s->usb_qsel >= ARRAY_SIZE(s->usb_q)) {
+            return 0;
+        }
+        /* Idle means nothing is outstanding on the selected queue. */
+        return s->usb_q[s->usb_qsel].done ? 1 : 0;
+    case REG_UNK2:
+        return 1;
+    case REG_IRQ:
+        return s->usb_irq;
+    case REG_QSEL:
+        return s->usb_qsel;
+    case REG_UNK3:
+        return 0;
+    case REG_NEXT_DEVICE:
+        return ~0ULL;
+    default:
+        return 0;
+    }
+}
+
+static void bdif_usb_write(VMAppleBdifState *s, uint64_t reg, uint64_t value)
+{
+    struct VMAppleBdifUSBQueue *q;
+
+    switch (reg) {
+    case REG_UNK2:
+        /* A stage of the boot chain connecting to the port, or leaving it. */
+        s->vusb->rom_frontend_on = value != 0;
+        vusb_set_online(s->vusb, value != 0);
+        s->usb_q[0].pending = s->usb_q[1].pending = 0;
+        s->usb_q[0].done = s->usb_q[1].done = true;
+        break;
+    case REG_IRQ:
+        s->usb_irq = value;
+        break;
+    case REG_QSEL:
+        s->usb_qsel = value;
+        break;
+    case REG_CMD:
+        if (s->usb_qsel >= ARRAY_SIZE(s->usb_q)) {
+            break;
+        }
+        q = &s->usb_q[s->usb_qsel];
+        q->done = false;
+        if (s->usb_qsel == 0) {
+            q->pending = value;
+            bdif_usb_deliver(s->vusb, s);
+            break;
+        }
+        /* Queue 1: the guest is answering. Read the message out of the chain
+         * now: the guest is done with the buffer the moment it submits it. */
+        if (!s->vusb->rom_frontend_on) {
+            break;
+        }
+        {
+            uint32_t room = 0, n;
+            g_autofree uint8_t *msg = NULL;
+
+            bdif_usb_walk(s, value, false, NULL, 0, &room);
+            msg = g_malloc(room);
+            n = bdif_usb_walk(s, value, false, msg, room, NULL);
+            if (n >= 2) {
+                vusb_put_response(s->vusb, msg[0], msg[1], msg + 2, n - 2);
+            }
+        }
+        q->done = true;
+        break;
+    default:
+        break;
+    }
+}
+
 static uint64_t bdif_read(void *opaque, hwaddr offset, unsigned size)
 {
     uint64_t ret = -1;
     uint64_t devid = offset & REG_DEVID_MASK;
+
+    if (devid == DEVID_USB && bdif_usb_get(opaque)) {
+        VMAppleBdifState *s = opaque;
+        uint64_t v = bdif_usb_read(s, offset & ~REG_DEVID_MASK);
+
+        trace_bdif_read(offset, size, v);
+        return v;
+    }
 
     switch (offset & ~REG_DEVID_MASK) {
     case REG_STATUS:
@@ -208,6 +454,11 @@ static void bdif_write(void *opaque, hwaddr offset,
 
     trace_bdif_write(offset, size, value);
 
+    if (devid == DEVID_USB && bdif_usb_get(s)) {
+        bdif_usb_write(s, offset & ~REG_DEVID_MASK, value);
+        return;
+    }
+
     switch (offset & ~REG_DEVID_MASK) {
     case REG_CMD:
         switch (devid) {
@@ -239,6 +490,10 @@ static const MemoryRegionOps bdif_ops = {
 static void bdif_init(Object *obj)
 {
     VMAppleBdifState *s = VMAPPLE_BDIF(obj);
+
+    s->frontend.opaque = s;
+    s->frontend.deliver = bdif_usb_deliver;
+    s->usb_q[0].done = s->usb_q[1].done = true;
 
     memory_region_init_io(&s->mmio, obj, &bdif_ops, obj,
                          "VMApple Backdoor Interface", VMAPPLE_BDIF_SIZE);

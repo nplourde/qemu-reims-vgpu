@@ -5,6 +5,7 @@ config VMAPPLE_AES
 
 config VMAPPLE_BDIF
     bool
+    select VMAPPLE_VUSB
 
 config VMAPPLE_CFG
     bool
