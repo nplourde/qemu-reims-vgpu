@@ -3423,8 +3423,17 @@ foreach target : target_dirs
     # for the host's architecture.  Use accelerator_targets as a proxy to
     # figure out which target can support PVG on this host: HVF's on macOS,
     # KVM's on Linux.
+    #
+    # TCG's aarch64 target is added here for mBoot: an arm64 guest driven
+    # from an x86-64 host has no accelerator to name, and QEMU's target page
+    # size for aarch64 is 4 KiB as it is on x86-64, so apple-gfx's own
+    # sizing checks read the same. What differs is the dirty source, which
+    # only KVM has: apple_gfx_realize leaves config->dirty_source unset
+    # unless a KVM VM fd backs the guest, so under TCG the device realizes
+    # and runs without dirty tracking.
     if pvg.found() and (target in accelerator_targets.get('CONFIG_HVF', []) or
-                        target in accelerator_targets.get('CONFIG_KVM', []))
+                        target in accelerator_targets.get('CONFIG_KVM', []) or
+                        (have_tcg and target == 'aarch64-softmmu'))
       target_kconfig += 'CONFIG_MAC_PVG=y'
     endif
 
