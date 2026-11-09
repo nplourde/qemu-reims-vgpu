@@ -42,6 +42,7 @@
 #include "hw/usb/hcd-xhci-pci.h"
 #include "hw/virtio/virtio-pci.h"
 #include "hw/vmapple/vmapple.h"
+#include "hw/vmapple/vusb.h"
 #include "net/net.h"
 #include "qapi/error.h"
 #include "qapi/visitor.h"
@@ -150,7 +151,7 @@ static const int irqmap[] = {
 
 static void create_bdif(VMAppleMachineState *vms, MemoryRegion *mem)
 {
-    DeviceState *bdif;
+    DeviceState *bdif, *vusb;
     SysBusDevice *bdif_sb;
     DriveInfo *di_aux = drive_get(IF_PFLASH, 0, 0);
     DriveInfo *di_root = drive_get(IF_PFLASH, 0, 1);
@@ -169,6 +170,13 @@ static void create_bdif(VMAppleMachineState *vms, MemoryRegion *mem)
         error_report("No root device. Please specify one as virtio drive.");
         exit(1);
     }
+
+    /* The message engine of the USB device port, the link a restore runs over.
+     * The boot ROM reaches it through BDIF's channel 0x00100000; its kernel gets
+     * there through a virtio function instead. Made before BDIF so that BDIF,
+     * which looks it up on first use, finds it. */
+    vusb = qdev_new(TYPE_VMAPPLE_VUSB);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(vusb), &error_fatal);
 
     /* PV backdoor device */
     bdif = qdev_new(TYPE_VMAPPLE_BDIF);

@@ -12,6 +12,9 @@ config VMAPPLE_CFG
 config VMAPPLE_VIRTIO_BLK
     bool
 
+config VMAPPLE_VUSB
+    bool
+
 config VMAPPLE
     bool
     depends on ARM
