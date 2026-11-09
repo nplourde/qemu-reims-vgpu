@@ -15,7 +15,11 @@ config VMAPPLE_VIRTIO_BLK
 config VMAPPLE
     bool
     depends on ARM
-    depends on HVF
+    # HVF is not a requirement of this device model: it is a requirement of
+    # how upstream catches iBoot's hand-off to the kernel (write-protecting
+    # RAM and reading x0 out of the hypervisor's vCPU) and of programming the
+    # pointer authentication keys. vmapple_handoff_poll does the same catch
+    # accel-neutrally, which is what lets this machine run under TCG.
     depends on MAC_PVG
     default y if ARM
     imply PCI_DEVICES

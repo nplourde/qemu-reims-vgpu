@@ -48,14 +48,17 @@
 #include "qapi/qapi-visit-common.h"
 #include "qobject/qlist.h"
 #include "standard-headers/linux/input.h"
-#include "system/hvf.h"
-#include "system/hvf_int.h"
 #include "system/reset.h"
 #include "system/runstate.h"
 #include "system/system.h"
+#include "qemu/timer.h"
 #include "target/arm/gtimer.h"
 #include "target/arm/cpu.h"
+#ifdef CONFIG_HVF
+#include "system/hvf.h"
+#include "system/hvf_int.h"
 #include "target/arm/hvf_arm.h"
+#endif
 
 struct VMAppleMachineState {
     MachineState parent;
@@ -73,6 +76,11 @@ struct VMAppleMachineState {
     MemoryRegion ecam_alias;
     uint64_t uuid;
     char *tablet;
+    /*
+     * Where there is no hypervisor to take the hand-off, the timer that
+     * looks for it; see vmapple_handoff_poll.
+     */
+    QEMUTimer *handoff;
 };
 
 #define TYPE_VMAPPLE_MACHINE   MACHINE_TYPE_NAME("vmapple")
@@ -567,6 +575,7 @@ static void vmapple_no_sep(VMAppleMachineState *vms, uint8_t *args)
     stl_le_p(args + 0x68, MAX(len, end + size));
 }
 
+#ifdef CONFIG_HVF
 static bool vmapple_exec_fault(CPUState *cpu, hwaddr ipa)
 {
     VMAppleMachineState *vms = VMAPPLE_MACHINE(qdev_get_machine());
@@ -601,6 +610,60 @@ static bool vmapple_exec_fault(CPUState *cpu, hwaddr ipa)
                                 HV_MEMORY_EXEC));
     return true;
 }
+#endif /* CONFIG_HVF */
+
+#ifndef CONFIG_HVF
+/*
+ * The same hand-off, caught without a hypervisor.
+ *
+ * HVF write-protects the guest's RAM: the first instruction fetched from it
+ * is iBoot's last word before the kernel, and at that moment the kernel is
+ * resident and x0 holds XNU's boot_args, so the two patches of the kernel
+ * cache and of its device tree can be applied before a single kernel
+ * instruction has run. TCG has no such trap. It keeps each vCPU's registers
+ * in CPUState where the main loop can read them under the BQL, and this
+ * machine runs some orders of magnitude slower than that check costs, so
+ * poll for it instead: x0 holding boot_args version 2 and pc inside the
+ * kernel image is the same test the fault makes.
+ *
+ * The interval bounds how much of the kernel runs before DoNotUseSEP and the
+ * paravirtualized spin waits are patched out, so keep it short; both patches
+ * are idempotent and cost nothing once applied, and neither is large.
+ */
+#define VMAPPLE_HANDOFF_POLL_MS 1
+
+static void vmapple_handoff_poll(void *opaque)
+{
+    VMAppleMachineState *vms = opaque;
+    CPUARMState *env;
+    uint64_t base = 0, top = 0;
+    uint8_t *args, *kernel;
+
+    if (!first_cpu) {
+        return;
+    }
+    env = &ARM_CPU(first_cpu)->env;
+
+    /* XNU's boot_args, version 2: physBase and topOfKernelData */
+    args = vmapple_ram(vms, env->xregs[0], 0x70);
+    if (args && lduw_le_p(args + 2) == 2) {
+        base = ldq_le_p(args + 16);
+        top = ldq_le_p(args + 32);
+    }
+    kernel = base < top ? vmapple_ram(vms, base, top - base) : NULL;
+    if (!kernel || !is_a64(env) || env->pc < base || env->pc >= top) {
+        /* Still in iBoot */
+        timer_mod(vms->handoff, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) +
+                  VMAPPLE_HANDOFF_POLL_MS);
+        return;
+    }
+
+    vmapple_no_sep(vms, args);
+    vmapple_skip_pac_waits(kernel, top - base);
+
+    /* One hand-off per boot: the firmware asks once, and does not again. */
+}
+#endif /* !CONFIG_HVF */
 
 static void vmapple_reset(void *opaque)
 {
@@ -608,10 +671,15 @@ static void vmapple_reset(void *opaque)
     hwaddr base = vms->memmap[VMAPPLE_FIRMWARE].base;
 
     cpu_set_pc(first_cpu, base);
+#ifdef CONFIG_HVF
     hvf_arm_exec_fault = vmapple_exec_fault;
     assert_hvf_ok(hv_vm_protect(vms->memmap[VMAPPLE_MEM].base,
                                 MACHINE(vms)->ram_size,
                                 HV_MEMORY_READ | HV_MEMORY_WRITE));
+#else
+    timer_mod(vms->handoff, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) +
+              VMAPPLE_HANDOFF_POLL_MS);
+#endif
 }
 
 static void mach_vmapple_init(MachineState *machine)
@@ -806,7 +874,16 @@ static void vmapple_machine_class_init(ObjectClass *oc, const void *data)
     mc->minimum_page_bits = 12;
     mc->possible_cpu_arch_ids = vmapple_possible_cpu_arch_ids;
     mc->cpu_index_to_instance_props = vmapple_cpu_index_to_props;
+#ifdef CONFIG_HVF
     mc->default_cpu_type = ARM_CPU_TYPE_NAME("host");
+#else
+    /*
+     * The CPU a hypervisor would run the guest on does not exist without one:
+     * under TCG this machine's own IDs are what the guest reads, so ask for
+     * the model TCG describes as fully featured. -cpu max overrides it.
+     */
+    mc->default_cpu_type = ARM_CPU_TYPE_NAME("max");
+#endif
     mc->get_default_cpu_node_id = vmapple_get_default_cpu_node_id;
     mc->get_vgic_bases = vmapple_get_vgic_bases;
     mc->default_ram_id = "mach-vmapple.ram";
@@ -835,6 +912,9 @@ static void vmapple_instance_init(Object *obj)
      */
     vms->tablet = g_strdup("usb-vmapple-tablet");
 
+    vms->handoff = timer_new_ms(QEMU_CLOCK_VIRTUAL, vmapple_handoff_poll,
+                               vms);
+
     object_property_add_uint64_ptr(obj, "uuid", &vms->uuid,
                                    OBJ_PROP_FLAG_READWRITE);
     object_property_set_description(obj, "uuid", "Machine UUID (SDOM)");
@@ -843,6 +923,9 @@ static void vmapple_instance_init(Object *obj)
 static void vmapple_instance_finalize(Object *obj)
 {
     VMAppleMachineState *vms = VMAPPLE_MACHINE(obj);
+
+    timer_del(vms->handoff);
+    timer_free(vms->handoff);
 
     g_free(vms->tablet);
 }
