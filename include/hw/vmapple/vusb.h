@@ -26,6 +26,13 @@
 #define VUSB_FRAME_RSP   2 /* QEMU -> bridge: subtype is one of VUSB_MSG_* */
 #define VUSB_FRAME_STATE 3 /* QEMU -> bridge: subtype 1 online, 0 offline;
                             * payload, when present, is the u32 session counter */
+/* Requests carry a subtype of the guest-facing set (below); the link needs one
+ * more for itself, because an IN transfer is "no payload but a length" and a
+ * stream cannot tell that from a message whose payload happens to be empty. For
+ * this subtype the length in the header is how much the host may take and NO
+ * payload follows. The guest still sees type 1 with len set and nothing after
+ * the header, which is what its own front-end expects. */
+#define VUSB_LINK_REQ_IN 4
 #define VUSB_FRAME_HDR 8
 #define VUSB_FRAME_MAX (64 * 1024) /* the most a single message may carry; a
                                     * restore's data chunks are far smaller */

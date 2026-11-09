@@ -34,6 +34,17 @@ static void vusb_link_send(VMAppleVUSBState *d, uint8_t kind, uint8_t subtype,
                            uint16_t ep, const uint8_t *payload, uint32_t len);
 static void vusb_link_drain(VMAppleVUSBState *d);
 
+/* Whether some stage of the guest holds the port, and which session's transfers
+ * are live because of it. */
+static void vusb_link_state(VMAppleVUSBState *d)
+{
+    uint8_t session[4];
+
+    stl_le_p(session, d->session);
+    vusb_link_send(d, VUSB_FRAME_STATE, d->online ? 1 : 0, 0, session,
+                   sizeof session);
+}
+
 VMAppleVUSBState *vusb_find(void)
 {
     bool ambiguous = false;
@@ -75,13 +86,7 @@ void vusb_set_online(VMAppleVUSBState *d, bool on)
 
     /* Tell the bridge: a boot stage has taken or released the port, and its
      * session number says which transfers it owns. */
-    if (qemu_chr_fe_backend_connected(&d->chr)) {
-        uint8_t session[4];
-
-        stl_le_p(session, d->session);
-        vusb_link_send(d, VUSB_FRAME_STATE, on ? 1 : 0, 0, session,
-                       sizeof session);
-    }
+    vusb_link_state(d);
 }
 
 bool vusb_queue_request(VMAppleVUSBState *d, uint8_t type, uint8_t ep,
@@ -263,6 +268,16 @@ static void vusb_link_frame(VMAppleVUSBState *d, uint8_t kind, uint8_t subtype,
         return;
     }
 
+    if (subtype == VUSB_LINK_REQ_IN) {
+        /* A length with nothing behind it: exactly what the front-end wants to
+         * see for an IN transfer. */
+        subtype = VMAPPLE_VUSB_REQ_DATA;
+    }
+    if (!subtype || subtype > VMAPPLE_VUSB_REQ_PAUSE) {
+        warn_report("vmapple-vusb: the bridge sent type %u on endpoint 0x%x, "
+                    "neither of which the port has", subtype, ep);
+        return;
+    }
     if (!vusb_queue_request(d, subtype, ep, payload, len)) {
         warn_report("vmapple-vusb: cannot post a %u byte request of type %u on "
                     "endpoint 0x%x: nobody is on the bus or the ring is full",
@@ -278,12 +293,15 @@ static void vusb_link_read(void *opaque, const uint8_t *buf, int size)
 
     for (;;) {
         const uint8_t *p = d->rx->data;
-        uint32_t len;
+        uint32_t len, payload;
 
         if (d->rx->len < VUSB_FRAME_HDR) {
             return;
         }
         len = ldl_le_p(p + 4);
+        /* An IN request announces how much the host may take without sending
+         * anything, so there are no payload bytes to wait for. */
+        payload = p[1] == VUSB_LINK_REQ_IN ? 0 : len;
         if (len > VUSB_FRAME_MAX) {
             error_report("vmapple-vusb: the bridge announced a %u byte "
                          "message, the most is %d; abandoning that link", len,
@@ -291,13 +309,13 @@ static void vusb_link_read(void *opaque, const uint8_t *buf, int size)
             g_byte_array_set_size(d->rx, 0);
             return;
         }
-        if (d->rx->len < VUSB_FRAME_HDR + len) {
+        if (d->rx->len < VUSB_FRAME_HDR + payload) {
             return; /* payload still arriving */
         }
 
         vusb_link_frame(d, p[0], p[1], lduw_le_p(p + 2), p + VUSB_FRAME_HDR,
                         len);
-        g_byte_array_remove_range(d->rx, 0, VUSB_FRAME_HDR + len);
+        g_byte_array_remove_range(d->rx, 0, VUSB_FRAME_HDR + payload);
     }
 }
 
@@ -311,7 +329,26 @@ static int vusb_link_can_read(void *opaque)
 
 static void vusb_link_event(void *opaque, QEMUChrEvent event)
 {
+    VMAppleVUSBState *d = opaque;
+
     trace_vmapple_vusb_link_event(event);
+
+    if (event == CHR_EVENT_OPENED) {
+        /* A bridge that joins in the middle of a restore has to be told where
+         * it stands: whether some stage of the guest holds the port, and which
+         * session's transfers are live. Otherwise a restore client started after
+         * the guest was already on the bus would wait for an online announcement
+         * that went past long before it connected. */
+        vusb_link_state(d);
+        return;
+    }
+
+    /* Whoever was playing the USB host role has gone away. Anything still
+     * queued belongs to a conversation nobody will finish, and the next bridge
+     * must not inherit it: the guest would sit waiting for a request from a
+     * host that no longer exists. */
+    vusb_drop_queue(&d->requests);
+    vusb_drop_queue(&d->responses);
 }
 
 static void vusb_realize(DeviceState *dev, Error **errp)
