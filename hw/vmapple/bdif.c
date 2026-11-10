@@ -15,8 +15,11 @@
 #include "qemu/error-report.h"
 #include "qemu/bswap.h"
 #include "qemu/module.h"
+#include "qemu/timer.h"
 #include "trace.h"
 #include "hw/vmapple/vmapple.h"
+#include "hw/core/irq.h"
+#include "hw/core/qdev.h"
 #include "hw/core/sysbus.h"
 #include "hw/block/block.h"
 #include "qapi/error.h"
@@ -41,6 +44,10 @@ struct VMAppleBdifState {
     /* Which queue a REG_CMD write refers to, and the interrupt the guest asked
      * for. Two submissions in flight at most, one per queue. */
     uint32_t usb_qsel, usb_irq;
+    /* The line this machine wired to the GIC for the USB channel, and the timer
+     * that lets go of it. See bdif_usb_interrupt(). */
+    qemu_irq usb_irq_line;
+    QEMUTimer *usb_irq_timer;
     struct VMAppleBdifUSBQueue {
         /* A chain the guest submitted whose transfer has not completed. */
         uint64_t pending;
@@ -185,6 +192,36 @@ static uint32_t bdif_usb_walk(VMAppleBdifState *s, uint64_t chain,
     return done;
 }
 
+/* What Apple's own front-end does to learn that a submission completed is poll
+ * REG_BUSY: measured over a run of AVPBooter.vmapple2, it wrote REG_QSEL and
+ * read REG_BUSY 21 million times while waiting for the first request of a
+ * restore, and never took an interrupt. A driver written for Apple's real
+ * hardware will not poll: it names an interrupt in REG_IRQ and waits on it,
+ * which is what the line below is for.
+ *
+ * The assertion is held briefly and then let go by itself. No register anyone
+ * has seen acknowledges a completion, so waiting for one that may never arrive
+ * would strand the channel with the line stuck high. */
+static void bdif_usb_irq_release(void *opaque)
+{
+    VMAppleBdifState *s = opaque;
+
+    trace_bdif_usb_irq(s->usb_irq, 0);
+    qemu_set_irq(s->usb_irq_line, 0);
+}
+
+static void bdif_usb_interrupt(VMAppleBdifState *s)
+{
+    if (!s->usb_irq_line) {
+        /* A -device with no vmapple machine behind it: nothing to ring. */
+        return;
+    }
+    trace_bdif_usb_irq(s->usb_irq, 1);
+    qemu_set_irq(s->usb_irq_line, 1);
+    timer_mod(s->usb_irq_timer,
+              qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 10);
+}
+
 /* Queue 0 has a buffer from the guest and QEMU has a request for it: fill it. */
 static void bdif_usb_deliver(VMAppleVUSBState *d, void *opaque)
 {
@@ -229,6 +266,7 @@ static void bdif_usb_deliver(VMAppleVUSBState *d, void *opaque)
     vusb_drop_request(d);
     q->done = true;
     q->pending = 0;
+    bdif_usb_interrupt(s);
 }
 
 static uint64_t bdif_usb_read(VMAppleBdifState *s, uint64_t reg)
@@ -487,6 +525,22 @@ static const MemoryRegionOps bdif_ops = {
     },
 };
 
+static void bdif_realize(DeviceState *dev, Error **errp)
+{
+    VMAppleBdifState *s = VMAPPLE_BDIF(dev);
+
+    /* One output, for the USB channel; the machine connects it to its GIC (see
+     * create_bdif). What a guest writes to REG_IRQ is Apple's own numbering of
+     * the backdoor interface's sources, and how that maps onto the lines this
+     * machine has is not known: AVPBooter names 1 for the USB channel and 3 for
+     * the root one, and neither is a line anyone has observed ringing. So the
+     * number is kept for the guest to read back and traced, and the line the
+     * machine wires is chosen by the machine. Henge never rings one at all. */
+    qdev_init_gpio_out_named(dev, &s->usb_irq_line, "usb-irq", 1);
+    s->usb_irq_timer = timer_new_ms(QEMU_CLOCK_REALTIME,
+                                    bdif_usb_irq_release, s);
+}
+
 static void bdif_init(Object *obj)
 {
     VMAppleBdifState *s = VMAPPLE_BDIF(obj);
@@ -510,6 +564,7 @@ static void bdif_class_init(ObjectClass *klass, const void *data)
     DeviceClass *dc = DEVICE_CLASS(klass);
 
     dc->desc = "VMApple Backdoor Interface";
+    dc->realize = bdif_realize;
     device_class_set_props(dc, bdif_properties);
 }
 

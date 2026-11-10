@@ -113,6 +113,9 @@ enum {
     VMAPPLE_AES_1,
     VMAPPLE_AES_2,
     VMAPPLE_BDOOR,
+    /* The USB channel of the backdoor interface, ringed when a submission it is
+     * waiting on completes. Not a window in memory: this only carries an IRQ. */
+    VMAPPLE_BDOOR_USB,
     VMAPPLE_MEMMAP_LAST,
 };
 
@@ -147,6 +150,7 @@ static const int irqmap[] = {
     [VMAPPLE_APV_IOSFC] = 0x10,
     [VMAPPLE_APV_GFX] = 0x11,
     [VMAPPLE_AES_1] = 0x12,
+    [VMAPPLE_BDOOR_USB] = 0x13,
     [VMAPPLE_PCIE] = 0x20,
     [VMAPPLE_GICV2M] = 0x80
 };
@@ -203,6 +207,15 @@ static void create_bdif(VMAppleMachineState *vms, MemoryRegion *mem)
     qdev_prop_set_drive(DEVICE(bdif), "root", blk_by_legacy_dinfo(di_root));
 
     sysbus_realize_and_unref(bdif_sb, &error_fatal);
+
+    /* The backdoor interface has no interrupt line in upstream's map, because
+     * upstream's BDIF has no source that ring one: the block engine is polled
+     * through the doorbell and there was nothing else until the USB channel.
+     * This is the line that channel rings when a submission it was holding
+     * completes (see bdif.c). */
+    qdev_connect_gpio_out_named(bdif, "usb-irq", 0,
+                                qdev_get_gpio_in(vms->gic,
+                                                 vms->irqmap[VMAPPLE_BDOOR_USB]));
 }
 
 static void create_pvpanic(VMAppleMachineState *vms, MemoryRegion *mem)
