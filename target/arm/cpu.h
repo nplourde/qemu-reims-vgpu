@@ -1046,6 +1046,19 @@ struct ArchCPU {
      * 0 - disabled, 1 - smc, 2 - hvc
      */
     uint32_t psci_conduit;
+    /*
+     * Answer Apple's paravirtualized pointer-authentication hypercalls
+     * (SMCCC 0xC1000000-0xC10000F0) in TCG's PSCI emulation. A guest on an
+     * Apple virtual platform is not allowed to write its PAC keys from EL1, so
+     * iBoot and XNU ask the hypervisor to do it; under HVF that hypervisor is
+     * Hypervisor.framework, which answers without involving QEMU. Under TCG
+     * there is no other hypervisor in the picture, so these ids fall to the
+     * default answer of NOT_SUPPORTED and the boot stops where it asked: with
+     * them answered, the same restore gets from a few dozen translated blocks
+     * after iBootStage2 hands over to thousands at kernel addresses. Set by the
+     * machine that has such a hypervisor.
+     */
+    bool psci_answer_vmapple_pac;
 
     /*
      * If true, when another CPU powers this one on (PSCI CPU_ON), this

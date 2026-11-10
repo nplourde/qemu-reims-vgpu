@@ -2512,6 +2512,9 @@ static const Property arm_cpu_properties[] = {
                       backcompat_pauth_default_use_qarma5, false),
     DEFINE_PROP_BOOL("cpu-on-copies-pauth-keys", ARMCPU,
                      cpu_on_copies_pauth_keys, false),
+    /* Answer Apple's paravirtualized PAC hypercalls in PSCI emulation; see cpu.h. */
+    DEFINE_PROP_BOOL("psci-answer-vmapple-pac", ARMCPU,
+                     psci_answer_vmapple_pac, false),
 };
 
 static const gchar *arm_gdb_arch_name(CPUState *cs)

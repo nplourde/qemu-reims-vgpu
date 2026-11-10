@@ -868,8 +868,19 @@ static void mach_vmapple_init(MachineState *machine)
          * each CPU holds. The boot firmware sets them on the boot CPU
          * only, so start each CPU the guest powers on with the keys of
          * the CPU that powers it on, and all CPUs share them.
+         *
+         * Under TCG there is no other hypervisor to answer, and the calls do
+         * not go away on their own: measured on this machine, iBootStage2
+         * issued 0xC1000000 with its argument pages at 0x7409_8000 and
+         * 0x740a_0000, and after that refused answer the run produced no more
+         * exceptions, no more console output, and only a few dozen translated
+         * blocks in two new regions. So ask this emulator to answer them too,
+         * with what Hypervisor.framework is reported to give out: success, and
+         * no key programmed.
          */
         object_property_set_bool(cpu, "cpu-on-copies-pauth-keys", true,
+                                 &error_fatal);
+        object_property_set_bool(cpu, "psci-answer-vmapple-pac", true,
                                  &error_fatal);
 
         /* Secondary CPUs start in PSCI powered-down state */

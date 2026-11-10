@@ -88,6 +88,52 @@ void arm_handle_psci_call(ARMCPU *cpu)
         goto err;
     }
 
+    /*
+     * Apple's virtual platforms paravirtualize pointer authentication: a guest
+     * may not write its PAC keys from EL1, so iBootStage2 and XNU ask the
+     * hypervisor to install them (SMCCC 0xC1000000 SET_INITIAL_STATE,
+     * 0xC1000001 GET_DEFAULT_KEYS, 0xC1000002 SET_A_KEYS, 0xC1000003 SET_B_KEYS,
+     * 0xC1000004/5 EL0 diversifier, 0xC1000006 SET_G_KEY, 0xC10000F0 NOP).
+     * Under HVF those are answered by Hypervisor.framework and never reach
+     * QEMU; under TCG this emulator is the hypervisor, so it has to answer.
+     *
+     * What it answers is that the call succeeded, having programmed nothing:
+     * the keys TCG already holds are used consistently for signing and for
+     * authenticating, so there is no key for a caller to install, and
+     * GET_DEFAULT_KEYS only has to name two. What is measured on this machine:
+     * iBootStage2 issued 0xC1000000 with argument pages at 0x7409_8000 and
+     * 0x740a_0000, and that was the last hypercall of the run - no further
+     * exceptions, no further console output, and a few dozen translated blocks
+     * in two new regions (0x7475_2488+, 0xaca0_0000) before silence. It is not
+     * a visible retry loop: the whole run contains three hypervisor calls.
+     * Whether the silence after a refused call is a halt, an idle loop or a
+     * slow error path is not established; answering success is what lets that
+     * be asked. The trace event above already prints the four arguments.
+     */
+    if (cpu->psci_answer_vmapple_pac &&
+        (param[0] & 0xffffff00) == 0xc1000000) {
+        switch ((uint32_t)param[0]) {
+        case 0xc1000000:
+        case 0xc1000002:
+        case 0xc1000003:
+        case 0xc1000004:
+        case 0xc1000005:
+        case 0xc1000006:
+        case 0xc10000f0:
+            break;
+        case 0xc1000001:
+            if (is_a64(env)) {
+                env->xregs[2] = 0x524f50;   /* the two ids that name default keys */
+                env->xregs[3] = 0x4a4f50;
+            }
+            break;
+        default:
+            ret = QEMU_PSCI_RET_NOT_SUPPORTED;
+            break;
+        }
+        goto err;
+    }
+
     switch (param[0]) {
         CPUState *target_cpu_state;
         ARMCPU *target_cpu;
