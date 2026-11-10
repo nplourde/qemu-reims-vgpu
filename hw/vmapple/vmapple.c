@@ -44,6 +44,7 @@
 #include "hw/virtio/virtio-pci.h"
 #include "hw/vmapple/vmapple.h"
 #include "hw/vmapple/vusb.h"
+#include "trace.h"
 #include "net/net.h"
 #include "qapi/error.h"
 #include "qapi/visitor.h"
@@ -86,6 +87,12 @@ struct VMAppleMachineState {
      * looks for it; see vmapple_handoff_poll.
      */
     QEMUTimer *handoff;
+    /*
+     * The rtc-select window at 0x30240000: its registers are plain storage
+     * except the counter and the driver id; see create_rtc_select().
+     */
+    MemoryRegion rtc_select_mr;
+    uint64_t rtc_select[8];
 };
 
 #define TYPE_VMAPPLE_MACHINE   MACHINE_TYPE_NAME("vmapple")
@@ -112,6 +119,9 @@ enum {
     VMAPPLE_APV_IOSFC,
     VMAPPLE_AES_1,
     VMAPPLE_AES_2,
+    /* Not a device upstream maps: the window a guest reads to decide which RTC
+     * driver to bind. Its absence is fatal; see create_rtc_select(). */
+    VMAPPLE_RTC_SELECT,
     VMAPPLE_BDOOR,
     /* The USB channel of the backdoor interface, ringed when a submission it is
      * waiting on completes. Not a window in memory: this only carries an IRQ. */
@@ -136,6 +146,7 @@ static const MemMapEntry memmap[] = {
     [VMAPPLE_APV_IOSFC] =          { 0x30210000, 0x00010000 },
     [VMAPPLE_AES_1] =              { 0x30220000, 0x00004000 },
     [VMAPPLE_AES_2] =              { 0x30230000, 0x00004000 },
+    [VMAPPLE_RTC_SELECT] =         { 0x30240000, 0x00004000 },
     [VMAPPLE_PCIE_ECAM] =          { 0x40000000, 0x10000000 },
     [VMAPPLE_PCIE_MMIO] =          { 0x50000000, 0x1fff0000 },
 
@@ -380,6 +391,94 @@ static void create_rtc(const VMAppleMachineState *vms)
     int irq = vms->irqmap[VMAPPLE_RTC];
 
     sysbus_create_simple("pl031", base, qdev_get_gpio_in(vms->gic, irq));
+}
+
+/*
+ * The window a guest reads to pick between the PL031 above and Apple's own
+ * virtual RTC.
+ *
+ * Upstream's map stops at the second AES engine at 0x3023ffff, and nothing
+ * answers the window just past it - which is not a quiet omission. Firmware
+ * from a Sonoma-era IPSW reads 0x30240040 during the second boot stage and
+ * takes a data abort into an iBoot panic when nothing is there (measured here:
+ * the abort and its far are quoted in docs/RESTORE-ATTEMPT.md), so no guest of
+ * that era boots a restore ramdisk on this machine at all.
+ *
+ * What it reads there selects the driver: 0xf001 says "the PL031 is the clock",
+ * which is the one create_rtc() instantiates, and anything else points the
+ * guest at Apple's virtual RTC instead. The rest of the window is what that
+ * virtual RTC's kernel driver uses: a 64-bit microsecond counter at +0 (unix
+ * time; the wall clock is that counter plus an offset the guest keeps in NVRAM
+ * under "AvpRtc", which is absent until the guest sets its clock), plain storage
+ * at +0x18 for the enable bit, +0x20 for interrupt control and +0x38 for the
+ * alarm. Nothing here times anything or raises an interrupt: what has been seen
+ * of the firmware's use is reading these back. Henge's model does the same
+ * thing, which is the other place this set of answers has been observed to work.
+ */
+#define RTC_SELECT_COUNTER      0x00
+#define RTC_SELECT_ENABLE       0x18
+#define RTC_SELECT_INT_CTRL     0x20
+#define RTC_SELECT_ALARM        0x38
+/* The answer that points the guest at the PL031 rather than at avp-rtc. */
+#define RTC_SELECT_IS_PL031     0xf001
+
+static uint64_t rtc_select_read(void *opaque, hwaddr off, unsigned size)
+{
+    VMAppleMachineState *vms = opaque;
+
+    if (off == 0x40) {
+        return RTC_SELECT_IS_PL031;
+    }
+    if (off < 0x40 && !(off & 7) && off) {
+        return vms->rtc_select[off / 8];
+    }
+    if (off == RTC_SELECT_COUNTER || off == RTC_SELECT_COUNTER + 4) {
+        /* GLib's clock, in microseconds since the epoch - what this counter is. */
+        uint64_t us = (uint64_t) g_get_real_time();
+
+        if (off) {
+            return us >> 32;
+        }
+        return size == 4 ? (uint32_t) us : us;
+    }
+
+    trace_vmapple_rtc_select_read(off, size);
+    return 0;
+}
+
+static void rtc_select_write(void *opaque, hwaddr off, uint64_t val,
+                             unsigned size)
+{
+    VMAppleMachineState *vms = opaque;
+
+    if (off && off < 0x40 && !(off & 7)) {
+        vms->rtc_select[off / 8] = val;
+        return;
+    }
+    trace_vmapple_rtc_select_write(off, val, size);
+}
+
+static const MemoryRegionOps rtc_select_ops = {
+    .read = rtc_select_read,
+    .write = rtc_select_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = {
+        .min_access_size = 1,
+        .max_access_size = 8,
+    },
+    .impl = {
+        .min_access_size = 4,
+        .max_access_size = 8,
+    },
+};
+
+static void create_rtc_select(VMAppleMachineState *vms, MemoryRegion *sysmem)
+{
+    memory_region_init_io(&vms->rtc_select_mr, OBJECT(vms), &rtc_select_ops,
+                          vms, "vmapple-rtc-select",
+                          vms->memmap[VMAPPLE_RTC_SELECT].size);
+    memory_region_add_subregion(sysmem, vms->memmap[VMAPPLE_RTC_SELECT].base,
+                                &vms->rtc_select_mr);
 }
 
 static DeviceState *gpio_key_dev;
@@ -795,6 +894,7 @@ static void mach_vmapple_init(MachineState *machine)
     create_gfx(vms, sysmem);
     create_uart(vms, VMAPPLE_UART, sysmem, serial_hd(0));
     create_rtc(vms);
+    create_rtc_select(vms, sysmem);
     create_pcie(vms);
 
     create_gpio_devices(vms, VMAPPLE_GPIO, sysmem);

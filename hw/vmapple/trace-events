@@ -27,3 +27,9 @@ vmapple_vusb_request(uint32_t type, uint32_t ep, uint32_t len) "request type=%u 
 vmapple_vusb_response(uint32_t type, uint32_t ep, uint32_t len) "response type=%u ep=0x%x len=%u"
 vmapple_vusb_link_frame(uint32_t kind, uint32_t subtype, uint32_t ep, uint32_t len) "link frame kind=%u subtype=%u ep=0x%x len=%u"
 vmapple_vusb_link_event(int event) "link event %d"
+
+# The rtc-select window: what a guest asks for beyond the counter, the storage
+# registers and the driver id. Nothing has been seen here from Apple's firmware;
+# if it ever says otherwise, this is where that shows up.
+vmapple_rtc_select_read(uint64_t off, unsigned size) "rtc-select read +0x%" PRIx64 " (size %u)"
+vmapple_rtc_select_write(uint64_t off, uint64_t val, unsigned size) "rtc-select write +0x%" PRIx64 " = 0x%" PRIx64 " (size %u)"
