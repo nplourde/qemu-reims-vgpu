@@ -29,6 +29,7 @@
 #include "qemu/guest-random.h"
 #ifdef CONFIG_TCG
 #include "accel/tcg/probe.h"
+#include "exec/tlb-flags.h"
 #include "accel/tcg/getpc.h"
 #include "semihosting/common-semi.h"
 #endif
@@ -9582,7 +9583,428 @@ static bool syndrome_is_sync_extabt(uint32_t syndrome)
     }
 }
 
+/*
+ * Read the four bytes at a guest address the way the faulting code itself saw
+ * them, through the translation that code was running under. Returns NULL for an
+ * address that translation does not cover - not mapped, or a device: reading a
+ * device port a second time on the way to reporting an exception taken from it
+ * is not free, and a fault raised here would be blamed on the original access,
+ * which would be a lie. The probing call used is the one documented as never
+ * raising, for exactly that reason.
+ */
+static const uint8_t *arm_probe_code_at(CPUARMState *env, vaddr where,
+                                        int mmu_idx, hwaddr *phys)
+{
+    void *host = NULL;
+    CPUTLBEntryFull *full = NULL;
+    int flags = probe_access_full_mmu(env, where, 4, MMU_DATA_LOAD, mmu_idx,
+                                      &host, &full);
+
+    if (!host || (flags & (TLB_INVALID_MASK | TLB_MMIO))) {
+        return NULL;
+    }
+    if (phys && full) {
+        *phys = full->phys_addr;
+    }
+    return host;
+}
+
+/*
+ * Report what was at the address a fault was taken on.
+ *
+ * Most faults name themselves well enough that this adds a line or two of
+ * context and nothing more. Some do not: an uncategorized undefined instruction
+ * has a zero syndrome by definition, so all its report says is that the CPU did
+ * not recognise something. The bytes there are then the whole of the evidence,
+ * and they distinguish three problems that look alike otherwise - a trap the
+ * guest put into its own text on purpose, an encoding this decoder does not know
+ * but the guest does, and data that control flow stepped into.
+ *
+ * Bytes rather than words, because that is the spelling the translator's own log
+ * uses: a fault report can then be set beside an `-d in_asm` window without
+ * anyone converting endianness in their head. And read through the translation
+ * the faulting code was using, because kernel text is relocated every boot, so
+ * an address in a report is not one that can be looked up afterwards.
+ *
+ * For the fault with no syndrome at all, widen the window to something that can
+ * actually be disassembled: nine words will not say which function any of it
+ * belongs to, and which of those three problems this is depends on nothing else.
+ */
+/*
+ * One candidate value: if it points at text the guest can read, print what is
+ * there.
+ */
+static void arm_log_fault_string(CPUARMState *env, int mmu_idx, const char *what,
+                                 uint64_t v)
+{
+    const uint8_t *p;
+
+    /* Any address above the first page is worth a probe: the guest's own
+     * translation tells us whether it is real, and reading a mapping costs
+     * nothing we would notice. */
+    if (v < 0x1000) {
+        return;
+    }
+    p = arm_probe_code_at(env, v, mmu_idx, NULL);
+    if (!p) {
+        /*
+         * Kernel pointers here carry a pointer-authentication signature in the
+         * bits above the address, which is exactly where the upper address bits
+         * of a kernel mapping sit. Guessing them back costs a few probes: the
+         * kernel text and data this guest uses all live just under
+         * 0xfffffe0000000000, so forcing the top bits and the sign bit gets a
+         * signed pointer back to something its own page tables accept.
+         */
+        static const uint64_t fixes[] = {
+            0x0000ffffffffffffULL,      /* keep the low 48, top nibbles ones */
+        };
+        uint64_t low = v & fixes[0];
+
+        for (int k = 0; k < 4 && !p; k++) {
+            uint64_t cand = low | 0xffff000000000000ULL;
+
+            if (k & 1) {
+                cand |= 0x800000000000ULL;
+            }
+            if (k & 2) {
+                cand &= ~0x800000000000ULL;
+            }
+            p = arm_probe_code_at(env, cand, mmu_idx, NULL);
+            if (p) {
+                qemu_log_mask(CPU_LOG_INT, "...with %s signed as 0x%016" PRIx64
+                              ", read at 0x%016" PRIx64 "\n",
+                          what, v, cand);
+            }
+        }
+    }
+    if (!p) {
+        qemu_log_mask(CPU_LOG_INT, "...with %s = 0x%016" PRIx64 " (unreadable)\n",
+                      what, v);
+        return;
+    }
+    GString *text = g_string_new(NULL);
+
+    while (text->len < 512) {
+        uint8_t c = p[text->len];
+
+        if (c == 0 || !(c >= 0x20 && c < 0x7f)) {
+            break;
+        }
+        g_string_append_c(text, c);
+    }
+    qemu_log_mask(CPU_LOG_INT, "...with %s = 0x%016" PRIx64 " text \"%s\"\n",
+                  what, v, text->str);
+    g_string_free(text, TRUE);
+}
+
+/*
+ * The registers as the faulting instruction left them, and what they point at.
+ *
+ * A fault report without arguments is half a sentence: by the time anyone reads
+ * the log, the values that would have said what the guest was working on are
+ * gone. At exception entry they are still exactly as the faulting code left
+ * them, and this is softmmu, so we can read through the guest's own page tables
+ * here as well - which turns a register holding a pointer into kernel data into
+ * the message the guest was in the middle of writing. The stack gets the same
+ * treatment: a formatted message lives in a buffer, and buffers get pointed at
+ * from the frame right above ours.
+ */
+static void arm_log_fault_args(CPUARMState *env, int mmu_idx)
+{
+    static const char *const names[] = {
+        "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10",
+        "x11", "x12", "x13", "x14", "x15", "x16", "x17", "x18", "x19", "x20",
+        "x21", "x22", "x23", "x24", "x25", "x26", "x27", "x28", "x29", "x30"
+    };
+
+    /*
+     * The AArch64 register file is xregs[]; regs[] is the AArch32 view of it,
+     * where a 64-bit register is one or two unrelated pieces.
+     */
+    qemu_log_mask(CPU_LOG_INT, "...with sp = 0x%016" PRIx64 " pc = 0x%016"
+                  PRIx64 "\n", env->xregs[31], env->pc);
+    for (int i = 0; i < 31; i++) {
+        arm_log_fault_string(env, mmu_idx, names[i], env->xregs[i]);
+    }
+
+    /*
+     * What the registers point at, not only whether it is text: the fault we
+     * care about landed in the middle of writing a record, so the arguments are
+     * sitting in memory behind one of these pointers.
+     */
+    for (int i = 8; i <= 30; i++) {
+        uint64_t v = env->xregs[i];
+        const uint8_t *p = arm_probe_code_at(env, v, mmu_idx, NULL);
+
+        if (!p) {
+            continue;
+        }
+        GString *row = g_string_new(NULL);
+
+        for (int k = 0; k < 10; k++) {
+            g_string_append_printf(row, " %016" PRIx64, ldn_he_p(p + 8 * k, 8));
+        }
+        qemu_log_mask(CPU_LOG_INT, "...%s = 0x%016" PRIx64 " holds:%s\n",
+                      names[i], v, row->str);
+        g_string_free(row, TRUE);
+    }
+
+    /*
+     * Everything on the stack near us that is either text or a kernel address.
+     * The frame pointers in this kernel are signed, which turns a walk into
+     * guesswork, and the record we care about was still being built: its
+     * arguments are on the stack next to the frame.
+     */
+    {
+        uint64_t sp = env->xregs[31];
+        int shown = 0;
+
+        for (uint64_t off = 0; off < 0x600 && shown < 24; off += 8) {
+            const uint8_t *slot = arm_probe_code_at(env, sp + off, mmu_idx,
+                                                    NULL);
+            if (!slot) {
+                continue;
+            }
+            uint64_t w = ldn_he_p(slot, 8);
+
+            if (w < 0x1000) {
+                if (w) {
+                    qemu_log_mask(CPU_LOG_INT, "...stack +0x%03" PRIx64
+                                  " = 0x%" PRIx64 " (%" PRId64 ")\n",
+                                  off, w, (int64_t)w);
+                    shown++;
+                }
+                continue;
+            }
+            arm_log_fault_string(env, mmu_idx, "stack", w);
+            shown++;
+        }
+    }
+
+    /* The frame chain: two saved registers per frame, then the caller. */
+    uint64_t fp = env->xregs[29];
+
+    for (int depth = 0; depth < 4 && fp > 0x1000; depth++) {
+        const uint8_t *frame = arm_probe_code_at(env, fp, mmu_idx, NULL);
+
+        if (!frame) {
+            break;
+        }
+        uint64_t raw_next = ldn_he_p(frame + 8, 8);
+        uint64_t next = raw_next;
+
+        /* The saved frame pointer is signed as well; walk whatever maps. */
+        for (int k = 0; k < 4; k++) {
+            uint64_t cand = (next & 0x0000ffffffffffffULL)
+                            | 0xffff000000000000ULL;
+
+            if (k & 1) {
+                cand |= 0x800000000000ULL;
+            }
+            if (k & 2) {
+                cand &= ~0x800000000000ULL;
+            }
+            if (arm_probe_code_at(env, cand, mmu_idx, NULL)) {
+                next = cand;
+                break;
+            }
+        }
+
+        qemu_log_mask(CPU_LOG_INT, "...frame %d at 0x%016" PRIx64
+                      ": saved fp 0x%016" PRIx64 " return 0x%016" PRIx64
+                      " (as if pac stripped: 0x%016" PRIx64 ")\n",
+                      depth, fp, fp, next, ((int64_t)next << 16) >> 16);
+        arm_log_fault_string(env, mmu_idx, "return",
+                             ((int64_t)next << 16) >> 16);
+        for (int k = 2; k < 10; k++) {
+            uint64_t w = ldn_he_p(frame + 8 * k, 8);
+
+            if (w > 0x1000) {
+                arm_log_fault_string(env, mmu_idx, "slot", w);
+            }
+        }
+        fp = next;
+    }
+}
+
+/*
+ * Data that the person looking at a fault asked for, addressed by offset from
+ * the faulting instruction.
+ *
+ * Nothing in this kernel sits at a fixed address across boots, so an absolute
+ * address inside a debugging aid is worthless; an offset from the faulting
+ * instruction is not. The fault and the data live in the same relocated image,
+ * and the distances that an adrp/add pair encodes are image offsets, so one
+ * disassembly pass over one run yields probes that keep working in every later
+ * run. The list comes from the environment as signed hex offsets from the
+ * faulting pc; an optional name before = labels the line, and a register name
+ * probes whatever that register points at:
+ *
+ *     MBOOT_FAULT_PROBE=-0x5af2ac,zone_name=-0xbce4e4,x22
+ */
+static void arm_log_fault_probes(CPUState *cs, int idx, vaddr at)
+{
+    CPUARMState *env = &ARM_CPU(cs)->env;
+    int mmu_idx = arm_cpu_mmu_index(cs, false);
+    const char *spec = g_getenv("MBOOT_FAULT_PROBE");
+    static const struct {
+        const char *name;
+        int regno;
+    } regs[] = {
+        { "sp", 31 }, { "x0", 0 }, { "x1", 1 }, { "x2", 2 }, { "x8", 8 },
+        { "x19", 19 }, { "x20", 20 }, { "x21", 21 }, { "x22", 22 },
+        { "x23", 23 }, { "x24", 24 }, { "x25", 25 }, { "x26", 26 },
+        { "x27", 27 }, { "x28", 28 }, { "x29", 29 }, { "x30", 30 },
+    };
+
+    if (!spec || !*spec) {
+        return;
+    }
+    for (const char *tok = spec; tok && *tok;) {
+        const char *comma = strchr(tok, ',');
+        size_t len = comma ? (size_t)(comma - tok) : strlen(tok);
+        char *item = g_strndup(tok, len);
+        char *eq = strchr(item, '=');
+        const char *label = item;
+        const char *what = eq ? eq + 1 : item;
+        vaddr where = 0;
+        bool by_reg = false;
+        const uint8_t *mem;
+        GString *row;
+
+        if (eq) {
+            *eq = '\0';
+        }
+        for (unsigned r = 0; r < ARRAY_SIZE(regs); r++) {
+            if (g_strcmp0(what, regs[r].name) == 0) {
+                where = env->xregs[regs[r].regno];
+                by_reg = true;
+                break;
+            }
+        }
+        if (!by_reg) {
+            where = (vaddr)((intptr_t)at +
+                            (intptr_t)g_ascii_strtoll(what, NULL, 0));
+        }
+        mem = arm_probe_code_at(env, where, mmu_idx, NULL);
+        if (!mem) {
+            qemu_log_mask(CPU_LOG_INT, "...probe %s at 0x%016" VADDR_PRIx
+                          ": unmapped\n", label, where);
+            g_free(item);
+            tok = comma ? comma + 1 : NULL;
+            continue;
+        }
+        row = g_string_new(NULL);
+        for (int k = 0; k < 8; k++) {
+            g_string_append_printf(row, " %016" PRIx64,
+                                   ldn_he_p(mem + 8 * k, 8));
+        }
+        qemu_log_mask(CPU_LOG_INT, "...probe %s at 0x%016" VADDR_PRIx
+                      ": holds%s\n", label, where, row->str);
+        g_string_free(row, TRUE);
+        /*
+         * ... and the same bytes as text. A zone name, a property name or a
+         * format string is what anyone reading this is after, and such a
+         * pointer is rarely 8-byte aligned, so the words above say nothing.
+         */
+        {
+            GString *text = g_string_new(NULL);
+
+            for (int k = 0; k < 64 && mem[k]; k++) {
+                if (mem[k] >= 0x20 && mem[k] < 0x7f) {
+                    g_string_append_c(text, (char)mem[k]);
+                }
+            }
+            if (text->len) {
+                qemu_log_mask(CPU_LOG_INT, "...probe %s as text: \"%s\"\n",
+                              label, text->str);
+            }
+            g_string_free(text, TRUE);
+        }
+        /* And whatever those eight words point at, if that is text. */
+        for (int k = 0; k < 8; k++) {
+            arm_log_fault_string(env, mmu_idx, "probe target",
+                                 ldn_he_p(mem + 8 * k, 8));
+        }
+        g_free(item);
+        tok = comma ? comma + 1 : NULL;
+    }
+}
+
+static void arm_log_fault_code(CPUState *cs, int idx, vaddr at)
+{
+    CPUARMState *env = &ARM_CPU(cs)->env;
+    int mmu_idx = arm_cpu_mmu_index(cs, false);
+    GString *words = g_string_new(NULL);
+    bool any = false;
+
+    for (int i = -2; i <= 4; i++) {
+        const uint8_t *b = arm_probe_code_at(env, at + 4 * i, mmu_idx, NULL);
+
+        if (!b) {
+            g_string_append(words, "   ----");
+            continue;
+        }
+        g_string_append_printf(words, i == 0 ? " [%02x%02x %02x%02x]"
+                                             : " %02x%02x %02x%02x",
+                               b[0], b[1], b[2], b[3]);
+        any = true;
+    }
+    if (any) {
+        qemu_log_mask(CPU_LOG_INT, "...whose code:%s\n", words->str);
+    }
+    g_string_free(words, TRUE);
+
+    /*
+     * The physical address as well: an exception report only ever names the
+     * virtual one, which is worth nothing to anyone looking at the same guest
+     * in a later boot - kernel text is relocated every time. Where the bytes
+     * live in RAM can be watched across boots, which is how a question like
+     * "did the guest write these itself or did it load them" gets answered.
+     */
+    hwaddr where_phys = 0;
+
+    if (arm_probe_code_at(env, at, mmu_idx, &where_phys)) {
+        qemu_log_mask(CPU_LOG_INT, "...at physical 0x%016" HWADDR_PRIx "\n",
+                      where_phys);
+    }
+
+    /* A zero EC is the fault that said nothing; the rest identified themselves. */
+    if (idx != EXCP_UDEF || extract64(env->exception.syndrome, 26, 6) != 0) {
+        return;
+    }
+
+    /*
+     * Nothing identified this one, so ask the faulting code what it had in
+     * hand. This is the same reason a crash reporter prints registers.
+     */
+    arm_log_fault_args(env, mmu_idx);
+    arm_log_fault_probes(cs, idx, at);
+    for (int line = -64; line <= 96; line += 32) {
+        GString *row = g_string_new(NULL);
+        bool row_any = false;
+
+        for (int i = 0; i < 8; i++) {
+            const uint8_t *b = arm_probe_code_at(env, at + line + 4 * i,
+                                                 mmu_idx, NULL);
+            if (!b) {
+                g_string_append(row, "  ----");
+                continue;
+            }
+            g_string_append_printf(row, " %02x%02x%02x%02x", b[0], b[1], b[2],
+                                   b[3]);
+            row_any = true;
+        }
+        if (row_any) {
+            qemu_log_mask(CPU_LOG_INT, "...  %016" VADDR_PRIx ":%s\n",
+                          at + line, row->str);
+        }
+        g_string_free(row, TRUE);
+    }
+}
+
 /* Handle exception entry to a target EL which is using AArch64 */
+
 static void arm_cpu_do_interrupt_aarch64(CPUState *cs)
 {
     ARMCPU *cpu = ARM_CPU(cs);
@@ -9768,6 +10190,16 @@ static void arm_cpu_do_interrupt_aarch64(CPUState *cs)
     qemu_log_mask(CPU_LOG_INT, "...with SPSR 0x%" PRIx64 "\n", old_mode);
     qemu_log_mask(CPU_LOG_INT, "...with ELR 0x%" PRIx64 "\n",
                   env->elr_el[new_el]);
+
+    /*
+     * What was at the address this fault was taken on, and - when the fault
+     * says nothing of its own - enough around it to disassemble. See
+     * arm_log_fault_code() for why this is worth printing and how it avoids
+     * causing the very thing it is reporting.
+     */
+    if (qemu_loglevel_mask(CPU_LOG_INT)) {
+        arm_log_fault_code(cs, cs->exception_index, env->elr_el[new_el]);
+    }
 
     if (cpu_isar_feature(aa64_pan, cpu)) {
         /* The value of PSTATE.PAN is normally preserved, except when ... */
