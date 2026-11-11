@@ -9633,11 +9633,82 @@ static const uint8_t *arm_probe_code_at(CPUARMState *env, vaddr where,
 /*
  * One candidate value: if it points at text the guest can read, print what is
  * there.
+ *
+ * How much of it, and whether whitespace counts, is a knob: MBOOT_CALL_TEXT=<bytes>.
+ * Without it the old behaviour stands - one line of printable characters, stopped by
+ * the first newline. With it the buffer is read as far as it goes, page by page, and
+ * newlines come back escaped. The reason that is worth a knob at all is measured: a
+ * restore ramdisk logs its progress with os_log, and one of its messages in a 900-second
+ * run read "waiting for matching IOKit service: {" - the thing being waited for is the
+ * dictionary that follows, which one line of printable characters cannot show.
  */
+static int mboot_call_text_bytes(void)
+{
+    static bool decided;
+    static int bytes;
+
+    if (!decided) {
+        const char *spec = g_getenv("MBOOT_CALL_TEXT");
+
+        decided = true;
+        if (spec) {
+            bytes = (int)MIN(g_ascii_strtoll(spec, NULL, 0), 4096);
+        }
+    }
+    return bytes;
+}
+
+/*
+ * Text at a guest virtual address, read one guest page at a time: each probe asks for
+ * the page's own mapping, so a buffer that crosses a page boundary costs another probe
+ * rather than a read past the end of a host mapping. Whitespace is kept when asked for,
+ * escaped so that one log line still holds one message.
+ */
+static void arm_log_read_text(CPUARMState *env, int mmu_idx, uint64_t at,
+                              GString *text, int max, bool keep_ws)
+{
+    int taken = 0;              /* guest bytes consumed so far */
+
+    while (taken < max) {
+        uint64_t where = at + taken;
+        const uint8_t *p = arm_probe_code_at(env, where & ~0xfffULL, mmu_idx,
+                                            NULL);
+        int room;
+
+        if (!p) {
+            g_string_append_c(text, '~');
+            return;
+        }
+        p += where & 0xfff;
+        room = 0x1000 - (int)(where & 0xfff);
+        for (int i = 0; i < room && taken < max; i++, taken++) {
+            uint8_t c = p[i];
+
+            if (!c) {
+                return;
+            }
+            if (c >= 0x20 && c < 0x7f) {
+                g_string_append_c(text, c);
+                continue;
+            }
+            if (!keep_ws) {
+                return;
+            }
+            switch (c) {
+            case '\n': g_string_append_len(text, "\\n", 2); break;
+            case '\t': g_string_append_len(text, "\\t", 2); break;
+            case '\r': g_string_append_len(text, "\\r", 2); break;
+            default: return;
+            }
+        }
+    }
+}
+
 static void arm_log_fault_string(CPUARMState *env, int mmu_idx, const char *what,
                                  uint64_t v)
 {
     const uint8_t *p;
+    uint64_t at = v;
 
     /* Any address above the first page is worth a probe: the guest's own
      * translation tells us whether it is real, and reading a mapping costs
@@ -9671,6 +9742,7 @@ static void arm_log_fault_string(CPUARMState *env, int mmu_idx, const char *what
             }
             p = arm_probe_code_at(env, cand, mmu_idx, NULL);
             if (p) {
+                at = cand;
                 qemu_log_mask(CPU_LOG_INT, "...with %s signed as 0x%016" PRIx64
                               ", read at 0x%016" PRIx64 "\n",
                           what, v, cand);
@@ -9683,17 +9755,17 @@ static void arm_log_fault_string(CPUARMState *env, int mmu_idx, const char *what
         return;
     }
     GString *text = g_string_new(NULL);
+    int window = mboot_call_text_bytes();
 
-    while (text->len < 512) {
-        uint8_t c = p[text->len];
-
-        if (c == 0 || !(c >= 0x20 && c < 0x7f)) {
-            break;
-        }
-        g_string_append_c(text, c);
+    if (window) {
+        arm_log_read_text(env, mmu_idx, at, text, window, true);
+        qemu_log_mask(CPU_LOG_INT, "...with %s = 0x%016" PRIx64 " text[%d] \"%s\"\n",
+                      what, v, (int)text->len, text->str);
+    } else {
+        arm_log_read_text(env, mmu_idx, at, text, 512, false);
+        qemu_log_mask(CPU_LOG_INT, "...with %s = 0x%016" PRIx64 " text \"%s\"\n",
+                      what, v, text->str);
     }
-    qemu_log_mask(CPU_LOG_INT, "...with %s = 0x%016" PRIx64 " text \"%s\"\n",
-                  what, v, text->str);
     g_string_free(text, TRUE);
 }
 
