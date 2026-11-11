@@ -9931,6 +9931,77 @@ static void arm_log_fault_probes(CPUState *cs, int idx, vaddr at)
     }
 }
 
+/*
+ * What a call carried.
+ *
+ * The log already names the kind of exception and where it was taken from, but not
+ * what was being asked. For the two call exceptions that is the whole question:
+ *
+ *   supervisor call (EL0 -> EL1): x16 is the syscall number in Apple's arm64 ABI, so
+ *   counting these says what a running guest spends its life asking for - and whether
+ *   it is waiting on something this machine never answers;
+ *   hypervisor call: x0 is an SMCCC function id. QEMU routes these to its PSCI
+ *   emulation and answers an unknown id with NOT_SUPPORTED, which is a perfectly good
+ *   way to leave a guest politely retrying forever. Naming the ids is how that gets
+ *   seen instead of guessed at.
+ *
+ * Ask for it with MBOOT_CALL_ARGS=svc,hvc (or all). Deliberately not on by default:
+ * a boot that takes thirty thousand of these produces thirty thousand extra lines.
+ */
+static int mboot_call_args_kind(void)
+{
+    static bool decided;
+    static int kind;
+
+    if (!decided) {
+        const char *spec = g_getenv("MBOOT_CALL_ARGS");
+
+        decided = true;
+        if (spec) {
+            if (strstr(spec, "svc")) {
+                kind |= 1;
+            }
+            if (strstr(spec, "hvc")) {
+                kind |= 2;
+            }
+            if (strstr(spec, "all")) {
+                kind |= 3;
+            }
+        }
+    }
+    return kind;
+}
+
+static void arm_log_call_args(CPUARMState *env, int mmu_idx, int idx)
+{
+    static const char *const names[] = {
+        "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"
+    };
+    bool svc = idx == EXCP_SWI;
+
+    qemu_log_mask(CPU_LOG_INT, "...%s asks with x0 0x%016" PRIx64
+                  " x1 0x%016" PRIx64 " x2 0x%016" PRIx64
+                  " x3 0x%016" PRIx64 " x4 0x%016" PRIx64
+                  " x5 0x%016" PRIx64 " x6 0x%016" PRIx64
+                  " x7 0x%016" PRIx64 "%s x16 0x%016" PRIx64 "\n",
+                  svc ? "call" : "hypercall",
+                  env->xregs[0], env->xregs[1], env->xregs[2], env->xregs[3],
+                  env->xregs[4], env->xregs[5], env->xregs[6], env->xregs[7],
+                  svc ? "" : ",", env->xregs[16]);
+
+    /*
+     * A syscall's pointer arguments are user addresses, which is the one place a
+     * log like this can name a file the guest opened or a buffer it filled - the
+     * same trick that turned a kernel register into a panic message, applied to
+     * calls from user level.
+     */
+    if (svc) {
+        for (int i = 0; i < 5; i++) {
+            arm_log_fault_string(env, mmu_idx, names[i], env->xregs[i]);
+        }
+    }
+}
+
 static void arm_log_fault_code(CPUState *cs, int idx, vaddr at)
 {
     CPUARMState *env = &ARM_CPU(cs)->env;
@@ -9970,6 +10041,11 @@ static void arm_log_fault_code(CPUState *cs, int idx, vaddr at)
     }
 
     /* A zero EC is the fault that said nothing; the rest identified themselves. */
+    if ((idx == EXCP_SWI || idx == EXCP_HVC) && (mboot_call_args_kind() &
+                                  (idx == EXCP_HVC ? 2 : 1))) {
+        arm_log_call_args(env, mmu_idx, idx);
+    }
+
     if (idx != EXCP_UDEF || extract64(env->exception.syndrome, 26, 6) != 0) {
         return;
     }
