@@ -253,6 +253,25 @@ static int vmapple_virtio_usb_set_status(VirtIODevice *vdev, uint8_t val)
         s->vusb->frontend = NULL;
     }
 
+    /* Whether a kernel driving this function says anything to the bridge is
+     * decided just below, and when it does not, the absence is the fact worth
+     * having: with only the wall clock beside it can a run tell whether a
+     * restore client's thirty seconds ran out before or after the guest's own
+     * USB driver was ready. */
+    if (getenv("MBOOT_VUSB_LOG")) {
+        struct timeval tv;
+        struct tm tm;
+        gettimeofday(&tv, NULL);
+        localtime_r(&tv.tv_sec, &tm);
+        error_report("[%02d:%02d:%02d.%03d] vmapple virtio-usb pci: driver "
+                     "status 0x%02x, %s the bus%s", tm.tm_hour, tm.tm_min,
+                     tm.tm_sec, (int)tv.tv_usec / 1000, val & 0xff,
+                     on ? "taking" : "leaving",
+                     s->vusb->rom_frontend_on ? " (kept quiet: the ROM's "
+                                              "channel still claims the port)"
+                                              : "");
+    }
+
     if (!s->vusb->rom_frontend_on) {
         vusb_set_online(s->vusb, on);
     }

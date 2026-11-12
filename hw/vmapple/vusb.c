@@ -84,6 +84,24 @@ void vusb_set_online(VMAppleVUSBState *d, bool on)
 
     trace_vmapple_vusb_online(d->session, on ? "went on" : "went off");
 
+    /* That trace event lands in whichever file -D picked, and it carries no
+     * clock. Every question worth asking about this device is of the form "how
+     * long after bootx": a restore client gets thirty seconds between naming
+     * bootx and giving up, and the moment a ramdisk's own USB driver takes the
+     * port is only ever visible here, as a session number. -D does not take
+     * QEMU's stderr, so saying it there as well, with the wall clock in it,
+     * puts this line and the bridge's trace on one timeline. */
+    if (getenv("MBOOT_VUSB_LOG")) {
+        struct timeval tv;
+        struct tm tm;
+        gettimeofday(&tv, NULL);
+        localtime_r(&tv.tv_sec, &tm);
+        error_report("[%02d:%02d:%02d.%03d] vmapple vusb: session %u guest "
+                     "%s the bus", tm.tm_hour, tm.tm_min, tm.tm_sec,
+                     (int)tv.tv_usec / 1000, d->session,
+                     on ? "took" : "left");
+    }
+
     /* Tell the bridge: a boot stage has taken or released the port, and its
      * session number says which transfers it owns. */
     vusb_link_state(d);
