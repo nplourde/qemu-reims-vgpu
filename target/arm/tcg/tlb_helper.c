@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include "qemu/osdep.h"
+#include "qemu/log.h"
 #include "cpu.h"
 #include "helper.h"
 #include "accel/tcg/cpu-loop.h"
@@ -347,6 +348,25 @@ void arm_cpu_do_transaction_failed(CPUState *cs, hwaddr physaddr,
 
     /* now we have a real cpu fault */
     cpu_restore_state(cs, retaddr);
+
+    /*
+     * mBoot fork: say which address got no answer.
+     *
+     * An unassigned range refuses the transaction, the memory layer reports
+     * MEMTX_ERROR, and this function turns that into an external abort - but the
+     * exception log it leaves behind names only where the guest was executing,
+     * never what it touched. A guest whose kernel dies in an external-abort storm
+     * is therefore un-diagnosable from outside: the aborts are visible by the
+     * thousands and their cause is not. This line is what makes "which device did
+     * this machine fail to provide?" answerable, and it costs one log line per
+     * failed transaction.
+     */
+    qemu_log_mask(CPU_LOG_INT,
+                  "...nothing answered: %s of vaddr 0x%016" PRIx64
+                  " (physical 0x%016" HWADDR_PRIx ") size %u response %d\n",
+                  access_type == MMU_INST_FETCH ? "fetch" :
+                  (access_type == MMU_DATA_LOAD ? "read" : "write"),
+                  (uint64_t)addr, physaddr, size, (int)response);
 
     fi.ea = arm_extabort_type(response);
     fi.type = ARMFault_SyncExternal;
