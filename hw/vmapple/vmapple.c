@@ -541,6 +541,18 @@ static void vmapple_firmware_init(VMAppleMachineState *vms,
     memory_region_add_subregion(get_system_memory(), base, &vms->fw_mr);
 }
 
+static uint64_t pcie_hole_probe_read(void *opaque, hwaddr addr, unsigned size)
+{
+    trace_vmapple_pcie_hole_probe(addr + 0x30280000, size, ~0ull);
+    return ~0ull;
+}
+
+static void pcie_hole_probe_write(void *opaque, hwaddr addr, uint64_t val,
+                                  unsigned size)
+{
+    trace_vmapple_pcie_hole_probe(addr + 0x30280000, size, val);
+}
+
 static void create_pcie(VMAppleMachineState *vms)
 {
     hwaddr base_mmio = vms->memmap[VMAPPLE_PCIE_MMIO].base;
@@ -560,6 +572,35 @@ static void create_pcie(VMAppleMachineState *vms)
     dev = qdev_new(TYPE_GPEX_HOST);
     qdev_prop_set_uint32(dev, "num-irqs", GPEX_NUM_IRQS);
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+
+    /*
+     * DIAGNOSTIC (not part of the machine): catch every access to the address
+     * space between the last device window below PCIe and QEMU's ECAM base,
+     * i.e. [0x30280000, 0x40000000). Why this matters: Apple's own device tree
+     * says the PCIe host's registers are <reg 0x30000000 + 0x10000000> in the
+     * address space of its parent (arm-io), and that parent has
+     * `ranges = <0 0x10000000 0x70000000>` - so the CPU address is 0x40000000,
+     * which is exactly where this machine maps ECAM. If some firmware or driver
+     * used the node's own #reg without that translation it would poke at
+     * 0x30000000 (BDIF) and at these otherwise-empty addresses; a scan of buses
+     * 2..8 of ECAM from such a base lands here. Reads answer all-ones, writes
+     * are dropped, and every hit is traced, so the run log says whether the
+     * guest looked for a PCI bus anywhere but the right place.
+     */
+    {
+        MemoryRegion *probe = g_new0(MemoryRegion, 1);
+        static const MemoryRegionOps probe_ops = {
+            .read = pcie_hole_probe_read,
+            .write = pcie_hole_probe_write,
+            .impl.min_access_size = 1, .impl.max_access_size = 8,
+            .valid.min_access_size = 1, .valid.max_access_size = 8,
+            .endianness = DEVICE_LITTLE_ENDIAN,
+        };
+        memory_region_init_io(probe, OBJECT(dev), &probe_ops, dev,
+                              "vmapple-pcie-hole-probe",
+                              base_ecam - 0x30280000);
+        memory_region_add_subregion(get_system_memory(), 0x30280000, probe);
+    }
 
     /* Map only the first size_ecam bytes of ECAM space */
     ecam_reg = sysbus_mmio_get_region(SYS_BUS_DEVICE(dev), 0);

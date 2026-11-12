@@ -42,3 +42,7 @@ vmapple_virtio_usb_status(unsigned status, int on) "status=0x%x on=%d"
 vmapple_virtio_usb_queue(int qindex, int waiting) "queue %d kicked (%d requests waiting)"
 vmapple_virtio_usb_request(uint64_t type, uint64_t ep, uint64_t len, uint64_t written) "request type=%" PRIu64 " ep=0x%" PRIx64 " len=%" PRIu64 " filled=%" PRIu64
 vmapple_virtio_usb_response(uint64_t type, uint64_t ep, uint64_t len) "response type=%" PRIu64 " ep=0x%" PRIx64 " len=%" PRIu64
+
+# DIAGNOSTIC: an access in the empty span between the last device window below
+# PCIe and QEMU's ECAM base. See the comment at the mapping in vmapple.c.
+vmapple_pcie_hole_probe(uint64_t addr, unsigned size, uint64_t val) "%" PRIx64 " (%u bytes) ->/-> 0x%" PRIx64
