@@ -159,6 +159,16 @@ struct VirtQueue
 };
 
 const char *virtio_device_names[] = {
+    /*
+     * Device type 0 is not a device the virtio spec defines, and it is what a
+     * vmapple machine's USB device function reports: Apple's transport matches
+     * that function on its PCI identity alone (vendor 0x106b, device 0x1a01),
+     * so nothing about the function depends on the type it carries. QEMU names
+     * every device type it instantiates, including in an assertion on this
+     * table, so give the one that is "no type" a name rather than let the
+     * emulator abort over a diagnostic.
+     */
+    [0] = "virtio-none",
     [VIRTIO_ID_NET] = "virtio-net",
     [VIRTIO_ID_BLOCK] = "virtio-blk",
     [VIRTIO_ID_CONSOLE] = "virtio-serial",

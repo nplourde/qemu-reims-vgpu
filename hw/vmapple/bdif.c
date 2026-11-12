@@ -128,9 +128,12 @@ static VMAppleVUSBState *bdif_usb_get(VMAppleBdifState *s)
 {
     if (!s->vusb) {
         s->vusb = vusb_find();
-        if (s->vusb) {
-            vusb_attach_frontend(s->vusb, &s->frontend);
-        }
+    }
+    if (s->vusb && s->vusb->frontend != &s->frontend) {
+        /* Re-claim the port every time its channel is used, not only the first
+         * time: the kernel's virtio front-end takes it when its driver reaches
+         * DRIVER_OK, and a later boot stage on this channel is the ROM again. */
+        vusb_attach_frontend(s->vusb, &s->frontend);
     }
     return s->vusb;
 }

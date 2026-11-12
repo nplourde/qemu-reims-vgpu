@@ -33,3 +33,12 @@ vmapple_vusb_link_event(int event) "link event %d"
 # if it ever says otherwise, this is where that shows up.
 vmapple_rtc_select_read(uint64_t off, unsigned size) "rtc-select read +0x%" PRIx64 " (size %u)"
 vmapple_rtc_select_write(uint64_t off, uint64_t val, unsigned size) "rtc-select write +0x%" PRIx64 " = 0x%" PRIx64 " (size %u)"
+
+# The kernel's front-end on the USB device port. Whether anything attaches to
+# the function at 106b:1a01 is the first question this device answers: DRIVER_OK
+# says a driver took the port, a kick says it posted buffers, and the last two
+# say what actually crossed the queues once it did.
+vmapple_virtio_usb_status(unsigned status, int on) "status=0x%x on=%d"
+vmapple_virtio_usb_queue(int qindex, int waiting) "queue %d kicked (%d requests waiting)"
+vmapple_virtio_usb_request(uint64_t type, uint64_t ep, uint64_t len, uint64_t written) "request type=%" PRIu64 " ep=0x%" PRIx64 " len=%" PRIu64 " filled=%" PRIu64
+vmapple_virtio_usb_response(uint64_t type, uint64_t ep, uint64_t len) "response type=%" PRIu64 " ep=0x%" PRIx64 " len=%" PRIu64

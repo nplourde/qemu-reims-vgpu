@@ -1,0 +1,446 @@
+/*
+ * VMApple's kernel-side front-end on the USB device port.
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ *
+ * A virtual Mac shows itself to the machine that installs it as a USB device.
+ * Two transports carry the same messages to the same message engine
+ * (hw/vmapple/vusb.c), and which one is live depends on which code of the guest
+ * owns the port:
+ *
+ *  - channel 0x00100000 of the backdoor interface, which AVPBooter and iBoot
+ *    use and over which a restore runs (hw/vmapple/bdif.c);
+ *  - this function, which the kernel's own driver uses once it has the port.
+ *
+ * What the function must look like is stated twice, independently, and neither
+ * statement is an inference:
+ *
+ *  - Apple's IOKit personality inside its own kernel collection for
+ *    VirtualMac2,1 names class AppleVirtIOUSBConfiguration, provider
+ *    AppleVirtIOTransport, and exactly one match key,
+ *    IOVirtIOPrimaryMatch = 0x1a01106b: vendor 0x106b in the low half, device
+ *    0x1a01 in the high. There is no key naming a virtio device type, so the
+ *    transport attaches on the PCI identity alone;
+ *  - another open implementation of this machine presents virtio device type 0
+ *    (unused by the spec) at PCI 106b:1a01, class 0x0c03fe, two virtqueues.
+ *
+ * The queue contract is stated in include/hw/vmapple/vusb.h and agrees with that
+ * implementation: queue 0 carries requests from the host to the guest as a
+ * six-byte header {u32 len, u8 endpoint, u8 type} plus payload, into a buffer
+ * the guest posted for exactly that; queue 1 carries the guest's answers as a
+ * two-byte header {u8 type, u8 endpoint} plus payload. The guest is on the bus
+ * from DRIVER_OK and off it at a device reset.
+ *
+ * Two things here have not been observed from the guest's side and are marked
+ * where they are: the queue size offered before the driver sets one, and the
+ * config space (none, as in the other implementation; a QEMU virtio function
+ * with no config space is legal, and Apple's transport is known to bind to it).
+ */
+
+#include "qemu/osdep.h"
+#include "hw/pci/pci.h"
+#include "hw/virtio/virtio.h"
+#include "hw/virtio/virtio-pci.h"
+#include "hw/vmapple/vusb.h"
+#include "qemu/error-report.h"
+#include "qemu/iov.h"
+#include "qemu/module.h"
+#include "qapi/error.h"
+#include "trace.h"
+
+#define TYPE_VMAPPLE_VIRTIO_USB     "vmapple-virtio-usb"
+OBJECT_DECLARE_SIMPLE_TYPE(VMAppleVirtIOUSB, VMAPPLE_VIRTIO_USB)
+
+/* The virtio device type. 0 is unused by the spec and is what the other
+ * implementation of this machine uses; Apple's transport does not look at it
+ * (see the personality above), which is why patching the PCI IDs afterwards -
+ * exactly as hw/vmapple/virtio-blk.c does for storage - works. */
+#define VMAPPLE_VIRTIO_USB_TYPE     0
+
+/* Queue 0: what QEMU has for the guest. Queue 1: the guest's answers. */
+#define VQ_REQUESTS                 0
+#define VQ_RESPONSES                1
+#define VQ_NUM                      2
+
+/* Not observed from the guest: the size offered until the driver asks for one
+ * of its own. A power of two, at or above what any front-end has asked for. */
+#define VQ_MAX_SIZE                 1024
+
+struct VMAppleVirtIOUSB {
+    VirtIODevice parent_obj;
+
+    /* The port's message engine, looked up rather than reached through the
+     * machine: same lookup BDIF uses. */
+    VMAppleVUSBState *vusb;
+
+    VirtQueue *requests;
+    VirtQueue *responses;
+
+    /* Registered with the engine while this function owns the port. */
+    VMAppleVUSBFrontend frontend;
+};
+
+static void vmapple_virtio_usb_write_request(VMAppleVirtIOUSB *s,
+                                             VirtQueueElement *elem,
+                                             const VMAppleVUSBMsg *m,
+                                             uint32_t *written)
+{
+    uint8_t hdr[6];
+    uint32_t room = 0, msg_len = 6 + (m->data ? m->len : 0), len_le;
+    g_autofree uint8_t *msg = NULL;
+    unsigned i;
+
+    for (i = 0; i < elem->in_num; i++) {
+        room += elem->in_sg[i].iov_len;
+    }
+
+    /* A request is {u32 len, u8 endpoint, u8 type} and then the payload. Same
+     * bytes over either transport, so the engine's message needs no reshaping. */
+    len_le = cpu_to_le32(m->len);
+    memcpy(hdr, &len_le, sizeof(len_le));
+    hdr[4] = m->ep;
+    hdr[5] = m->type;
+
+    if (room < msg_len) {
+        /* The guest sizes its buffers for the largest transfer it intends to
+         * take, so a request that does not fit is a wrong assumption about the
+         * guest worth saying out loud rather than quietly cutting down. */
+        warn_report("vmapple-virtio-usb: request ep 0x%x len %u does not fit "
+                    "a %u byte buffer", m->ep, m->len, room);
+    }
+
+    msg = g_malloc(msg_len);
+    memcpy(msg, hdr, sizeof(hdr));
+    if (m->data) {
+        memcpy(msg + sizeof(hdr), m->data, m->len);
+    }
+
+    *written = iov_from_buf_full(elem->in_sg, elem->in_num, 0, msg, msg_len);
+}
+
+/*
+ * The engine has something for the guest and this function owns the port: hand
+ * it over, one request per buffer the guest posted. Called with the BQL held,
+ * from either side - a kick from the guest, or a message from the link.
+ */
+static void vmapple_virtio_usb_deliver(VMAppleVUSBState *d, void *opaque)
+{
+    VMAppleVirtIOUSB *s = opaque;
+    const VMAppleVUSBMsg *m;
+    bool wrote = false;
+
+    if (!d->pci_frontend_on) {
+        /* Another front-end - the boot ROM's BDIF channel - owns the port. Its
+         * buffers are not ours to write. */
+        return;
+    }
+
+    while ((m = vusb_peek_request(d)) != NULL) {
+        VirtQueueElement *elem;
+        uint32_t written = 0;
+
+        elem = virtqueue_pop(s->requests, sizeof(VirtQueueElement));
+        if (!elem) {
+            /* The guest has no receive buffer posted right now. The request
+             * stays queued, and the next time it kicks this queue the request
+             * is still there. */
+            break;
+        }
+
+        vmapple_virtio_usb_write_request(s, elem, m, &written);
+        trace_vmapple_virtio_usb_request(m->type, m->ep, m->len, written);
+        vusb_drop_request(d);
+        /* written bytes of a buffer the guest posted for exactly this. */
+        virtqueue_push(s->requests, elem, written);
+        g_free(elem);
+        wrote = true;
+    }
+
+    if (wrote) {
+        virtio_notify(VIRTIO_DEVICE(s), s->requests);
+    }
+}
+
+/* The guest is answering: read its buffers and put them through the engine. */
+static void vmapple_virtio_usb_collect(VMAppleVirtIOUSB *s)
+{
+    VirtQueueElement *elem;
+    bool any = false;
+
+    while ((elem = virtqueue_pop(s->responses,
+                                 sizeof(VirtQueueElement))) != NULL) {
+        uint8_t hdr[2];
+        uint32_t room = 0, i;
+
+        for (i = 0; i < elem->out_num; i++) {
+            room += elem->out_sg[i].iov_len;
+        }
+
+        if (room >= sizeof(hdr)) {
+            g_autofree uint8_t *payload = NULL;
+            uint32_t got;
+
+            iov_to_buf_full(elem->out_sg, elem->out_num, 0, hdr, sizeof(hdr));
+            room -= sizeof(hdr);
+            if (room) {
+                payload = g_malloc(room);
+                got = iov_to_buf_full(elem->out_sg, elem->out_num,
+                                      sizeof(hdr), payload, room);
+            } else {
+                got = 0;
+            }
+            trace_vmapple_virtio_usb_response(hdr[0], hdr[1], got);
+            vusb_put_response(s->vusb, hdr[0], hdr[1], payload, got);
+        } else {
+            warn_report("vmapple-virtio-usb: a %u byte answer is too short "
+                        "for a two byte header", room);
+        }
+
+        virtqueue_push(s->responses, elem, 0);
+        g_free(elem);
+        any = true;
+    }
+
+    if (any) {
+        virtio_notify(VIRTIO_DEVICE(s), s->responses);
+    }
+}
+
+/* A kick says which queue the guest touched. */
+static void vmapple_virtio_usb_kick(VirtIODevice *vdev, VirtQueue *vq)
+{
+    VMAppleVirtIOUSB *s = VMAPPLE_VIRTIO_USB(vdev);
+
+    if (!s->vusb) {
+        return;
+    }
+    trace_vmapple_virtio_usb_queue(vq == s->responses ? 1 : 0,
+                                   vusb_request_count(s->vusb));
+    if (vq == s->responses) {
+        vmapple_virtio_usb_collect(s);
+    } else if (vq == s->requests) {
+        /* The guest has posted more room for requests. */
+        vmapple_virtio_usb_deliver(s->vusb, s);
+    }
+}
+
+/*
+ * The port is taken by whoever reaches DRIVER_OK, which is the same rule the
+ * engine states for the ROM's channel: from DRIVER_OK a stage of the guest is
+ * on the bus, and at a device reset (status 0) it is off it again. Whichever way
+ * the handover goes, both queues are dropped: they belong to whoever was
+ * talking before, and a buffer the ROM posted is memory the kernel owns now.
+ */
+static int vmapple_virtio_usb_set_status(VirtIODevice *vdev, uint8_t val)
+{
+    VMAppleVirtIOUSB *s = VMAPPLE_VIRTIO_USB(vdev);
+    bool on = val & VIRTIO_CONFIG_S_DRIVER_OK;
+
+    if (!s->vusb || on == s->vusb->pci_frontend_on) {
+        return 0;
+    }
+
+    trace_vmapple_virtio_usb_status(val, on);
+    s->vusb->pci_frontend_on = on;
+    if (on) {
+        /* The kernel has the port; nothing may go to the ROM's buffers again. */
+        s->vusb->rom_frontend_on = false;
+        vusb_attach_frontend(s->vusb, &s->frontend);
+    } else if (s->vusb->frontend == &s->frontend) {
+        /* Going away, and BDIF re-attaches the next time its channel is used.
+         * Until then nothing is delivered by anyone, which is right: nobody is
+         * on the bus. */
+        s->vusb->frontend = NULL;
+    }
+
+    if (!s->vusb->rom_frontend_on) {
+        vusb_set_online(s->vusb, on);
+    }
+    return 0;
+}
+
+static uint64_t vmapple_virtio_usb_get_features(VirtIODevice *vdev,
+                                                uint64_t features,
+                                                Error **errp)
+{
+    /* The same feature set the other implementation of this machine offers: a
+     * modern device with nothing vendor-specific in it. */
+    virtio_add_feature(&features, VIRTIO_F_VERSION_1);
+    return features;
+}
+
+static void vmapple_virtio_usb_realize(DeviceState *dev, Error **errp)
+{
+    VirtIODevice *vdev = VIRTIO_DEVICE(dev);
+    VMAppleVirtIOUSB *s = VMAPPLE_VIRTIO_USB(dev);
+
+    /* No device-specific config space, as in the other implementation of this
+     * function; Apple's transport is known to bind to that. */
+    virtio_init(vdev, VMAPPLE_VIRTIO_USB_TYPE, 0);
+
+    s->requests = virtio_add_queue(vdev, VQ_MAX_SIZE,
+                                   vmapple_virtio_usb_kick);
+    s->responses = virtio_add_queue(vdev, VQ_MAX_SIZE,
+                                    vmapple_virtio_usb_kick);
+
+    s->vusb = vusb_find();
+    if (!s->vusb) {
+        warn_report("vmapple-virtio-usb: no USB device port in this machine; "
+                    "the function will enumerate and negotiate but carry "
+                    "nothing. Start the machine with -machine vusb-chardev=... "
+                    "to give it one.");
+        return;
+    }
+
+    s->frontend.opaque = s;
+    s->frontend.deliver = vmapple_virtio_usb_deliver;
+    /* Not attached yet: the boot ROM's channel may take the port first, and the
+     * kernel's driver is what makes this front-end live. */
+}
+
+static void vmapple_virtio_usb_unrealize(DeviceState *dev)
+{
+    VirtIODevice *vdev = VIRTIO_DEVICE(dev);
+    VMAppleVirtIOUSB *s = VMAPPLE_VIRTIO_USB(dev);
+
+    if (s->vusb && s->vusb->frontend == &s->frontend) {
+        s->vusb->frontend = NULL;
+    }
+    virtio_delete_queue(s->requests);
+    virtio_delete_queue(s->responses);
+    virtio_cleanup(vdev);
+}
+
+static const VMStateDescription vmapple_virtio_usb_vmstate = {
+    .name = "vmapple-virtio-usb",
+    .minimum_version_id = 1,
+    .version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_VIRTIO_DEVICE,
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+static void vmapple_virtio_usb_class_init(ObjectClass *klass, const void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(klass);
+    VirtioDeviceClass *vdc = VIRTIO_DEVICE_CLASS(klass);
+
+    dc->desc = "VMApple USB device port, the kernel's front-end";
+    set_bit(DEVICE_CATEGORY_NETWORK, dc->categories);
+    dc->vmsd = &vmapple_virtio_usb_vmstate;
+    vdc->realize = vmapple_virtio_usb_realize;
+    vdc->unrealize = vmapple_virtio_usb_unrealize;
+    vdc->get_features = vmapple_virtio_usb_get_features;
+    vdc->set_status = vmapple_virtio_usb_set_status;
+}
+
+static const TypeInfo vmapple_virtio_usb_info = {
+    .name          = TYPE_VMAPPLE_VIRTIO_USB,
+    .parent        = TYPE_VIRTIO_DEVICE,
+    .instance_size = sizeof(VMAppleVirtIOUSB),
+    .class_init    = vmapple_virtio_usb_class_init,
+};
+
+/* ---------------------------------------------------------------------------
+ * vmapple-virtio-usb-pci: the same device on the PCIe bus of a vmapple machine.
+ * ------------------------------------------------------------------------- */
+
+#define TYPE_VMAPPLE_VIRTIO_USB_PCI "vmapple-virtio-usb-pci"
+OBJECT_DECLARE_SIMPLE_TYPE(VMAppleVirtIOUSBPCI, VMAPPLE_VIRTIO_USB_PCI)
+
+struct VMAppleVirtIOUSBPCI {
+    VirtIOPCIProxy parent_obj;
+    VMAppleVirtIOUSB vdev;
+};
+
+/* virtio-pci derives its PCI identity from the virtio device type, and there is
+ * no entry for a type this spec does not define. Patch the identity back, the
+ * same way hw/vmapple/virtio-blk.c does for 106b:1a00. */
+static void vmapple_virtio_usb_pci_realize(VirtIOPCIProxy *vpci_dev,
+                                           Error **errp)
+{
+    VMAppleVirtIOUSBPCI *dev = VMAPPLE_VIRTIO_USB_PCI(vpci_dev);
+    DeviceState *vdev = DEVICE(&dev->vdev);
+    uint8_t *config = vpci_dev->pci_dev.config;
+    int offset, previous = PCI_CAPABILITY_LIST;
+    uint8_t capabilities[PCI_CONFIG_SPACE_SIZE] = { 0 };
+
+    if (vpci_dev->nvectors == DEV_NVECTORS_UNSPECIFIED) {
+        /* One per queue plus the configuration change vector. Whether Apple's
+         * driver asks for MSI-X at all has not been observed; INTx stays
+         * available either way. */
+        vpci_dev->nvectors = VQ_NUM + 1;
+    }
+
+    qdev_realize(vdev, BUS(&vpci_dev->bus), errp);
+    if (errp && *errp) {
+        return;
+    }
+
+    pci_config_set_vendor_id(config, PCI_VENDOR_ID_APPLE);
+    pci_config_set_device_id(config, PCI_DEVICE_ID_APPLE_VIRTIO_USB);
+    pci_set_word(config + PCI_SUBSYSTEM_VENDOR_ID, PCI_VENDOR_ID_APPLE);
+    pci_set_word(config + PCI_SUBSYSTEM_ID, PCI_DEVICE_ID_APPLE_VIRTIO_USB);
+
+    /* Class: serial bus, USB device programming interface - what the port is.
+     * virtio-pci derived the class from the device type it does not know, so
+     * this goes back over what it wrote, along with the vendor and device IDs. */
+    pci_set_byte(config + PCI_CLASS_PROG, 0xfe);
+    pci_set_word(config + PCI_CLASS_DEVICE, PCI_CLASS_SERIAL_USB);
+
+    /* The same capability-ordering lesson hw/vmapple/virtio-blk.c records:
+     * Apple's cached capability lookup and its fallback disagree on descending
+     * lists. Keep QEMU's capabilities and offsets, enumerate in address order. */
+    for (offset = config[PCI_CAPABILITY_LIST]; offset;
+         offset = config[offset + PCI_CAP_LIST_NEXT]) {
+        capabilities[offset] = 1;
+    }
+    for (offset = PCI_CONFIG_HEADER_SIZE; offset < PCI_CONFIG_SPACE_SIZE;
+         offset++) {
+        if (capabilities[offset]) {
+            config[previous] = offset;
+            previous = offset + PCI_CAP_LIST_NEXT;
+        }
+    }
+    config[previous] = 0;
+}
+
+static void vmapple_virtio_usb_pci_class_init(ObjectClass *klass,
+                                              const void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(klass);
+    VirtioPCIClass *k = VIRTIO_PCI_CLASS(klass);
+    PCIDeviceClass *pcidev_k = PCI_DEVICE_CLASS(klass);
+
+    set_bit(DEVICE_CATEGORY_NETWORK, dc->categories);
+    dc->desc = "VMApple USB device port (kernel front-end)";
+    k->realize = vmapple_virtio_usb_pci_realize;
+    pcidev_k->vendor_id = PCI_VENDOR_ID_APPLE;
+    pcidev_k->device_id = PCI_DEVICE_ID_APPLE_VIRTIO_USB;
+    pcidev_k->revision = VIRTIO_PCI_ABI_VERSION;
+    pcidev_k->class_id = PCI_CLASS_SERIAL_USB;
+}
+
+static void vmapple_virtio_usb_pci_instance_init(Object *obj)
+{
+    VMAppleVirtIOUSBPCI *dev = VMAPPLE_VIRTIO_USB_PCI(obj);
+
+    virtio_instance_init_common(obj, &dev->vdev, sizeof(dev->vdev),
+                                TYPE_VMAPPLE_VIRTIO_USB);
+}
+
+static const VirtioPCIDeviceTypeInfo vmapple_virtio_usb_pci_info = {
+    .generic_name  = TYPE_VMAPPLE_VIRTIO_USB_PCI,
+    .instance_size = sizeof(VMAppleVirtIOUSBPCI),
+    .instance_init = vmapple_virtio_usb_pci_instance_init,
+    .class_init    = vmapple_virtio_usb_pci_class_init,
+};
+
+static void vmapple_virtio_usb_register_types(void)
+{
+    type_register_static(&vmapple_virtio_usb_info);
+    virtio_pci_types_register(&vmapple_virtio_usb_pci_info);
+}
+
+type_init(vmapple_virtio_usb_register_types)

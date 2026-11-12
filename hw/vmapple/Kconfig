@@ -13,6 +13,10 @@ config VMAPPLE_CFG
 config VMAPPLE_VIRTIO_BLK
     bool
 
+config VMAPPLE_VIRTIO_USB
+    bool
+    select VMAPPLE_VUSB
+
 config VMAPPLE_VUSB
     bool
 
@@ -41,3 +45,4 @@ config VMAPPLE
     select VMAPPLE_CFG
     select MAC_PVG_MMIO
     select VMAPPLE_VIRTIO_BLK
+    select VMAPPLE_VIRTIO_USB
