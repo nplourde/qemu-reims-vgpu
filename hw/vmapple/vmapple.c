@@ -811,8 +811,9 @@ static void vmapple_no_sep(VMAppleMachineState *vms, uint8_t *args)
 #define VMAPPLE_NCM_NEED "ncm-self-configure"
 #define VMAPPLE_NCM_GIVE "ncm-control-ecid-mac"
 
-static void vmapple_ncm_self_configure(VMAppleMachineState *vms)
+void vmapple_ncm_self_configure(void)
 {
+    VMAppleMachineState *vms = VMAPPLE_MACHINE(qdev_get_machine());
     static const char need[32] = VMAPPLE_NCM_NEED;
     static const char give[32] = VMAPPLE_NCM_GIVE;
     uint64_t base = vms->memmap[VMAPPLE_MEM].base;
@@ -873,12 +874,6 @@ static void vmapple_ncm_self_configure(VMAppleMachineState *vms)
  * are idempotent and cost nothing once applied, and neither is large.
  */
 #define VMAPPLE_HANDOFF_POLL_MS 1
-
-/* Once the guest is running under XNU, look for the device-tree property the
- * NCM data interface wants. See vmapple_ncm_self_configure for why the search
- * is over memory rather than at the tree the boot arguments name, and why
- * "after XNU started" is early enough to matter. */
-static bool vmapple_ncm_scanned;
 
 static void vmapple_handoff_poll(void *opaque)
 {
@@ -944,19 +939,6 @@ static void vmapple_handoff_poll(void *opaque)
          * done without catching it: once any vCPU is executing inside guest
          * RAM, XNU is up, and the device-tree property the NCM driver wants can
          * be renamed there and then - minutes before that driver starts. */
-        if (!vmapple_ncm_scanned) {
-            CPU_FOREACH(cs) {
-                CPUARMState *e = &ARM_CPU(cs)->env;
-                uint64_t ram = vms->memmap[VMAPPLE_MEM].base;
-
-                if (is_a64(e) && e->pc >= ram &&
-                    e->pc < ram + MACHINE(vms)->ram_size) {
-                    vmapple_ncm_scanned = true;
-                    vmapple_ncm_self_configure(vms);
-                    break;
-                }
-            }
-        }
         /* Still in iBoot */
         timer_mod(vms->handoff, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) +
                   VMAPPLE_HANDOFF_POLL_MS);
@@ -964,7 +946,7 @@ static void vmapple_handoff_poll(void *opaque)
     }
 
     vmapple_no_sep(vms, args);
-    vmapple_ncm_self_configure(vms);
+    vmapple_ncm_self_configure();
     vmapple_skip_pac_waits(kernel, top - base);
 
     /* One hand-off per boot: the firmware asks once, and does not again. */

@@ -20,4 +20,9 @@
 
 #define TYPE_VMAPPLE_VIRTIO_BLK_PCI "vmapple-virtio-blk-pci"
 
+/* Rename the device-tree property the NCM data interface wants, searching
+ * guest memory: see hw/vmapple/vmapple.c. Safe to call more than once; the
+ * second call finds the property already there and says so. */
+void vmapple_ncm_self_configure(void);
+
 #endif /* HW_VMAPPLE_VMAPPLE_H */

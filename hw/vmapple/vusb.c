@@ -17,6 +17,7 @@
 #include "trace.h"
 #include "chardev/char-fe.h"
 #include "hw/vmapple/vusb.h"
+#include "hw/vmapple/vmapple.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/core/qdev-properties-system.h"
 #include "hw/core/sysbus.h"
@@ -74,6 +75,13 @@ static void vusb_drop_queue(GQueue *q)
 
 void vusb_set_online(VMAppleVUSBState *d, bool on)
 {
+    if (on) {
+        /* The guest's USB device stack is up and has taken the port: XNU is
+         * running, its device tree is where it will stay, and the NCM data
+         * interface has not started yet - the only moment this machine can
+         * both observe and act before that driver reads its properties. */
+        vmapple_ncm_self_configure();
+    }
     assert(bql_locked());
 
     /* Coming back on is a new connection too: everything queued before belongs
