@@ -878,23 +878,37 @@ static bool vmapple_exec_fault(CPUState *cpu, hwaddr ipa)
 static void vmapple_handoff_poll(void *opaque)
 {
     VMAppleMachineState *vms = opaque;
-    CPUARMState *env;
+    CPUState *cs;
+    CPUARMState *env = NULL;
     uint64_t base = 0, top = 0;
-    uint8_t *args, *kernel;
+    uint8_t *args = NULL, *kernel = NULL;
 
-    if (!first_cpu) {
-        return;
-    }
-    env = &ARM_CPU(first_cpu)->env;
+    /* XNU's boot_args, version 2: physBase and topOfKernelData.
+     *
+     * Ask every vCPU, not the first one. Under HVF the write fault says which
+     * CPU fetched the first kernel instruction, so the test there is handed the
+     * right registers; a poll has to find that CPU itself, and the firmware may
+     * have been running on any of them. Testing first_cpu alone misses the
+     * hand-off completely on an SMP guest - which it has: nothing behind this
+     * point, not DoNotUseSEP nor the device-tree property the NCM driver wants
+     * nor the spin-wait patch, has ever run in a TCG run of this machine. */
+    CPU_FOREACH(cs) {
+        CPUARMState *e = &ARM_CPU(cs)->env;
 
-    /* XNU's boot_args, version 2: physBase and topOfKernelData */
-    args = vmapple_ram(vms, env->xregs[0], 0x70);
-    if (args && lduw_le_p(args + 2) == 2) {
-        base = ldq_le_p(args + 16);
-        top = ldq_le_p(args + 32);
+        args = vmapple_ram(vms, e->xregs[0], 0x70);
+        if (args && lduw_le_p(args + 2) == 2) {
+            base = ldq_le_p(args + 16);
+            top = ldq_le_p(args + 32);
+            kernel = base < top ? vmapple_ram(vms, base, top - base) : NULL;
+            if (kernel && is_a64(e) && e->pc >= base && e->pc < top) {
+                env = e;
+                break;
+            }
+        }
+        args = NULL;
     }
-    kernel = base < top ? vmapple_ram(vms, base, top - base) : NULL;
-    if (!kernel || !is_a64(env) || env->pc < base || env->pc >= top) {
+
+    if (!env) {
         /* Still in iBoot */
         timer_mod(vms->handoff, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) +
                   VMAPPLE_HANDOFF_POLL_MS);
