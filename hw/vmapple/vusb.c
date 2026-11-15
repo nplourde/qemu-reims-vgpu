@@ -333,9 +333,41 @@ static void vusb_link_drain(VMAppleVUSBState *d)
     }
 }
 
+static void vusb_ncm_scan_fire(void *opaque)
+{
+    vmapple_ncm_self_configure();
+}
+
 static void vusb_link_frame(VMAppleVUSBState *d, uint8_t kind, uint8_t subtype,
                             uint16_t ep, const uint8_t *payload, uint32_t len)
 {
+    if (kind == VUSB_FRAME_HOST) {
+        /* A word from the host side, not a USB message: the bridge has just
+         * finished sending the restore ramdisk, so the guest is about to boot
+         * it, and whatever device-tree property this machine wants has to be
+         * there before the guest's own driver reads it. */
+        const char *e = getenv("MBOOT_NCM_SCAN_DELAY_S");
+        int delay = e ? atoi(e) : 60;
+
+        if (subtype != 1) {
+            warn_report("vmapple-vusb: the bridge sent a host event of "
+                        "subtype %u, which this emulator does not know",
+                        subtype);
+            return;
+        }
+        vusb_scan_for_ncm_property = false;
+        if (delay <= 0) {
+            vmapple_ncm_self_configure();
+            return;
+        }
+        warn_report("vmapple-vusb: the bridge says the restore ramdisk has "
+                    "been sent: searching guest memory for the NCM device-tree "
+                    "property in %d seconds, before the guest's driver reads "
+                    "it", delay);
+        timer_mod(d->ncm_scan, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) +
+                  (int64_t)delay * 1000);
+        return;
+    }
     if (kind != VUSB_FRAME_REQ) {
         error_report("vmapple-vusb: the bridge sent frame kind %u, which is "
                      "only ever sent by QEMU", kind);
@@ -444,6 +476,7 @@ static void vusb_instance_init(Object *obj)
 {
     VMAppleVUSBState *d = VMAPPLE_VUSB(obj);
 
+    d->ncm_scan = timer_new_ms(QEMU_CLOCK_VIRTUAL, vusb_ncm_scan_fire, d);
     g_queue_init(&d->requests);
     g_queue_init(&d->responses);
     d->rx = g_byte_array_new();

@@ -32,6 +32,16 @@
  * this subtype the length in the header is how much the host may take and NO
  * payload follows. The guest still sees type 1 with len set and nothing after
  * the header, which is what its own front-end expects. */
+/* One more kind, for the host side rather than the USB bus: the bridge knows
+ * things about the restore that the emulator cannot see, and the only moment
+ * to change a device-tree property the guest's driver is about to read is
+ * after the ramdisk has gone in and before the guest's NCM driver starts. For
+ * subtype 1 the bridge says "the restore ramdisk has been sent"; QEMU then
+ * searches guest memory for the property its NCM data interface wants, which
+ * takes tens of seconds and holds the lock while it does (hw/vmapple/
+ * vmapple.c). Nothing about this reaches the guest. */
+#define VUSB_FRAME_HOST 4
+
 #define VUSB_LINK_REQ_IN 4
 #define VUSB_FRAME_HDR 8
 #define VUSB_FRAME_MAX (64 * 1024) /* the most a single message may carry; a
@@ -96,6 +106,7 @@ struct VMAppleVUSBState {
     const struct VMAppleVUSBFrontend *frontend;
     /* True while some code of the guest holds the port open. */
     bool online;
+    QEMUTimer *ncm_scan;   /* the ramdisk went in: search for a property */
     /* True while the boot ROM's front-end owns it; false once the kernel's
      * driver has taken the port, whose buffers the ROM may no longer touch. */
     bool rom_frontend_on;
