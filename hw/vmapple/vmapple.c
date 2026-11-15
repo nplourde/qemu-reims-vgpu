@@ -868,6 +868,112 @@ int vmapple_ncm_self_configure(bool *live)
     return patched;
 }
 
+/*
+ * What the device tree says about NVRAM, and whether that is what the kernel
+ * reads.
+ *
+ * The restore engine's checkpoints after storage all wait on an IOKit service
+ * called IONVRAM, and none ever appears (docs/RESTORE-ATTEMPT.md, run 93:
+ * "failed to clear remap nvram variable", result=24). Reading xnu's own handler
+ * says why it can refuse to exist at all: the factory looks /chosen up on the
+ * ADT plane, first for a whole-store `nvram-raw` property and then for the bank
+ * geometry - `nvram-bank-size`, `nvram-bank-count`, `nvram-current-bank` - and
+ * returns nothing, so no service is published, if that probe fails. The guest
+ * has the geometry in one copy of its tree (gpa 0x77dc8904: 0x80000, 2, 1) and
+ * the tree we upload declares 0, 0, 0; which of those the probe sees has never
+ * been measured, because grepping guest RAM for a property name finds the name
+ * table as well as the tree and cannot tell the copies apart.
+ *
+ * So ask the question in the place the kernel asks it: search the spans that
+ * hold a tree copy for the padded property name, the way the NCM rename does,
+ * and report the length and value the record carries there. MBOOT_NVRAM_FIX=1
+ * additionally writes the value the geometry should have into a record whose
+ * value is zero, which is the difference between "the kernel was told the store
+ * is zero bytes" and "the store itself is wrong": the first is fixed here, and
+ * the second needs a synthesized store, which is what these logs are for.
+ */
+static const struct {
+    char name[32];
+    uint32_t want;      /* what a zero value should become, 0 leaves it alone */
+} vmapple_nvram_geom[] = {
+    { "nvram-bank-size",                 0x80000 },
+    { "nvram-bank-count",                  2 },
+    { "nvram-current-bank",                0 },
+};
+
+static const char vmapple_nvram_store[][32] = {
+    "nvram-raw",
+    "nvram-proxy-data",
+};
+
+int vmapple_nvram_geometry(void)
+{
+    VMAppleMachineState *vms = VMAPPLE_MACHINE(qdev_get_machine());
+    bool fix = g_str_equal(getenv("MBOOT_NVRAM_FIX") ?: "", "1");
+    int seen = 0, i, j;
+
+    for (i = 0; i < G_N_ELEMENTS(vmapple_ncm_where); i++) {
+        uint64_t from = vmapple_ncm_where[i].from;
+        uint64_t to = vmapple_ncm_where[i].to;
+        uint8_t *ram = vmapple_ram(vms, from, to - from), *hit;
+        uint64_t off = 0;
+
+        if (!ram) {
+            continue;
+        }
+        for (j = 0; j < G_N_ELEMENTS(vmapple_nvram_geom); j++) {
+            const char *want = vmapple_nvram_geom[j].name;
+            off = 0;
+            while ((hit = memmem(ram + off, (to - from) - off, want,
+                                 sizeof want)) != NULL) {
+                uint64_t at = (hit - ram) + sizeof want;
+                uint32_t len = ldl_le_p(ram + at);
+                uint32_t val = ldl_le_p(ram + at + 4);
+                off = at;
+                warn_report("vmapple: gpa 0x%" PRIx64 " %s: length %" PRIu32
+                            "%s, value %" PRIu32 " (0x%" PRIx32 ")",
+                            from + (hit - ram), want, len & INT32_MAX,
+                            len & (uint32_t)0x80000000 ? " with the top bit set"
+                                                       : "", val, val);
+                seen++;
+                if (fix && val == 0 && vmapple_nvram_geom[j].want) {
+                    stl_le_p(ram + at + 4,
+                             const_le32(vmapple_nvram_geom[j].want));
+                    warn_report("vmapple: gpa 0x%" PRIx64 " %s now says %u: if "
+                                "this is the copy the kernel reads, its NVRAM "
+                                "geometry probe has something to build a store "
+                                "from", from + (hit - ram), want,
+                                vmapple_nvram_geom[j].want);
+                }
+            }
+        }
+        for (j = 0; j < G_N_ELEMENTS(vmapple_nvram_store); j++) {
+            off = 0;
+            while ((hit = memmem(ram + off, (to - from) - off,
+                                 vmapple_nvram_store[j],
+                                 sizeof vmapple_nvram_store[j])) != NULL) {
+                uint64_t at = (hit - ram) + sizeof vmapple_nvram_store[j];
+                uint32_t len = ldl_le_p(ram + at);
+                off = at;
+                warn_report("vmapple: gpa 0x%" PRIx64 " %s: length %" PRIu32
+                            "%s - the store itself, not its geometry",
+                            from + (hit - ram), vmapple_nvram_store[j],
+                            len & INT32_MAX,
+                            len & (uint32_t)0x80000000 ? " with the top bit set"
+                                                       : "");
+                seen++;
+            }
+        }
+    }
+
+    if (!seen) {
+        warn_report("vmapple: no padded NVRAM property name in the spans a "
+                    "device-tree copy has been seen in: the kernel's NVRAM "
+                    "probe will find nothing to build a store from");
+    }
+    return seen;
+}
+
 #ifndef CONFIG_HVF
 /*
  * The same hand-off, caught without a hypervisor.
@@ -960,6 +1066,7 @@ static void vmapple_handoff_poll(void *opaque)
 
     vmapple_no_sep(vms, args);
     vmapple_ncm_self_configure(NULL);
+    vmapple_nvram_geometry();
     vmapple_skip_pac_waits(kernel, top - base);
 
     /* One hand-off per boot: the firmware asks once, and does not again. */

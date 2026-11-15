@@ -28,4 +28,9 @@
  * them was the copy the running kernel reads (hw/vmapple/vmapple.c). */
 int vmapple_ncm_self_configure(bool *live);
 
+/* What the device-tree copies the kernel can read say about NVRAM: logs the
+ * length and value each nvram-bank-* record carries, and with MBOOT_NVRAM_FIX=1
+ * replaces a zero value with the geometry the store needs. See vmapple.c. */
+int vmapple_nvram_geometry(void);
+
 #endif /* HW_VMAPPLE_VMAPPLE_H */
