@@ -13,6 +13,7 @@
 #include "qemu/main-loop.h"
 #include "qemu/bswap.h"
 #include "qemu/error-report.h"
+#include "qemu/timer.h"
 #include "trace.h"
 #include "chardev/char-fe.h"
 #include "hw/vmapple/vusb.h"
@@ -122,6 +123,7 @@ bool vusb_queue_request(VMAppleVUSBState *d, uint8_t type, uint8_t ep,
     m->type = type;
     m->ep = ep;
     m->len = len;
+    m->queued_ms = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
     if (len) {
         m->data = g_malloc(len);
         if (data) {
@@ -224,6 +226,11 @@ int vusb_request_count(VMAppleVUSBState *d)
     assert(bql_locked());
 
     return g_queue_get_length(&d->requests);
+}
+
+int64_t vusb_msg_age_ms(const VMAppleVUSBMsg *m)
+{
+    return qemu_clock_get_ms(QEMU_CLOCK_REALTIME) - m->queued_ms;
 }
 
 /* ---- the link to whatever plays the USB host role --------------------

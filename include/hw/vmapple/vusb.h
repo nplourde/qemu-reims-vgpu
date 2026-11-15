@@ -144,6 +144,12 @@ typedef struct VMAppleVUSBMsg {
     uint32_t len;
     /* NULL for an IN request, where len is how much the host may send. */
     uint8_t *data;
+    /* When this was queued, QEMU_CLOCK_REALTIME in ms. A front-end reports how
+     * long a request waited for a guest buffer, which is the one question a
+     * bridge cannot ask from its own side: an accepted write says the engine
+     * took the bytes, not that anyone upstream of the device controller wanted
+     * them. */
+    int64_t queued_ms;
 } VMAppleVUSBMsg;
 
 /* The request the guest should get next, oldest first, or NULL if none is
@@ -167,5 +173,8 @@ uint32_t vusb_next_response(VMAppleVUSBState *d, uint8_t ep, uint8_t *type,
 /* How many requests are waiting to reach the guest: a link uses this to stop
  * reading from its bridge before the ring overflows. */
 int vusb_request_count(VMAppleVUSBState *d);
+
+/* How long a request has been waiting for the guest to post a buffer, in ms. */
+int64_t vusb_msg_age_ms(const VMAppleVUSBMsg *m);
 
 #endif /* HW_VMAPPLE_VUSB_H */

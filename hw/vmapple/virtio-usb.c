@@ -43,6 +43,7 @@
 #include "hw/virtio/virtio-pci.h"
 #include "hw/vmapple/vusb.h"
 #include "qemu/error-report.h"
+#include "qemu/timer.h"
 #include "qemu/iov.h"
 #include "qemu/module.h"
 #include "qapi/error.h"
@@ -118,6 +119,14 @@ static void vmapple_virtio_usb_write_request(VMAppleVirtIOUSB *s,
     *written = iov_from_buf_full(elem->in_sg, elem->in_num, 0, msg, msg_len);
 }
 
+/* How long a queued request may sit without a guest buffer before it is worth
+ * naming in the log: one guest second of a bulk endpoint taking frames and
+ * answering nothing is the fact a restore run would pay to know. */
+#define VIRTIO_USB_STALE_MS 1000
+
+/* How many deliveries per endpoint are named before only the count continues. */
+#define VIRTIO_USB_SAMPLE 4
+
 /*
  * The engine has something for the guest and this function owns the port: hand
  * it over, one request per buffer the guest posted. Called with the BQL held,
@@ -143,11 +152,57 @@ static void vmapple_virtio_usb_deliver(VMAppleVUSBState *d, void *opaque)
         if (!elem) {
             /* The guest has no receive buffer posted right now. The request
              * stays queued, and the next time it kicks this queue the request
-             * is still there. */
+             * is still there.
+             *
+             * Say when it has stayed there long enough to matter, because this
+             * is the only place in the whole path that can tell a bridge the
+             * difference between "the host's bytes were taken" and "the device
+             * wanted them": the link's own write always succeeds, and an
+             * endpoint that answers nothing looks exactly like one that
+             * receives everything and drops it. Rate-limited, since a guest
+             * that never posts buffers would otherwise print once per frame. */
+            if (m->ep && vusb_msg_age_ms(m) >= VIRTIO_USB_STALE_MS) {
+                static int64_t last_warn_ms;
+                int64_t now = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
+
+                if (now - last_warn_ms >= VIRTIO_USB_STALE_MS) {
+                    last_warn_ms = now;
+                    warn_report("vmapple-virtio-usb: request type=%u ep=0x%02x "
+                                "len=%u has waited %lld ms for a guest buffer "
+                                "(%d queued, none posted)",
+                                m->type, m->ep, m->len,
+                                (long long)vusb_msg_age_ms(m),
+                                vusb_request_count(d));
+                }
+            }
             break;
         }
 
         vmapple_virtio_usb_write_request(s, elem, m, &written);
+        /* Both halves of the answer, stated positively: the first few bulk
+         * deliveries by endpoint, so a run can say "the guest posted a buffer
+         * and took this frame N ms after it was queued" instead of inferring it
+         * from the absence of a complaint, and a count afterwards so the total
+         * is on the record. */
+        if (m->ep) {
+            static int seen[256];
+
+            seen[m->ep]++;
+            if (seen[m->ep] <= VIRTIO_USB_SAMPLE) {
+                warn_report("vmapple-virtio-usb: guest took request type=%u "
+                            "ep=0x%02x len=%u %lld ms after it was queued "
+                            "(#%d on this endpoint, %d still queued)",
+                            m->type, m->ep, m->len,
+                            (long long)vusb_msg_age_ms(m), seen[m->ep],
+                            vusb_request_count(d));
+            }
+        }
+        if (m->ep && vusb_msg_age_ms(m) >= VIRTIO_USB_STALE_MS) {
+            warn_report("vmapple-virtio-usb: request type=%u ep=0x%02x len=%u "
+                        "reached the guest only after %lld ms",
+                        m->type, m->ep, m->len,
+                        (long long)vusb_msg_age_ms(m));
+        }
         trace_vmapple_virtio_usb_request(m->type, m->ep, m->len, written);
         vusb_drop_request(d);
         /* written bytes of a buffer the guest posted for exactly this. */
