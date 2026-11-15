@@ -892,14 +892,40 @@ static void vmapple_handoff_poll(void *opaque)
      * hand-off completely on an SMP guest - which it has: nothing behind this
      * point, not DoNotUseSEP nor the device-tree property the NCM driver wants
      * nor the spin-wait patch, has ever run in a TCG run of this machine. */
+    /* Has this test ever been right? Nothing behind it has printed a word in
+     * any run of this machine, so say what the registers actually hold while
+     * the search is still failing. Bounded and rare on purpose: once every
+     * five seconds of guest time, four times.
+     *
+     * Polls are counted in guest clock ticks of VMAPPLE_HANDOFF_POLL_MS, which
+     * is guest time rather than host time under TCG. */
+    static uint64_t polls;
+    bool report = ++polls % 5000 == 0 && polls <= 20000;
+
     CPU_FOREACH(cs) {
         CPUARMState *e = &ARM_CPU(cs)->env;
+        uint16_t version = 0xffff;
 
         args = vmapple_ram(vms, e->xregs[0], 0x70);
-        if (args && lduw_le_p(args + 2) == 2) {
+        if (args) {
+            version = lduw_le_p(args + 2);
+        }
+        if (report) {
+            warn_report("vmapple: hand-off poll #%llu: CPU %d pc=0x%" PRIx64
+                        " x0=0x%" PRIx64 " boot_args_version=%u%s",
+                        (unsigned long long)polls, cs->cpu_index, e->pc,
+                        e->xregs[0], version,
+                        args ? "" : " (x0 is not RAM this machine has)");
+        }
+        if (args && version == 2) {
             base = ldq_le_p(args + 16);
             top = ldq_le_p(args + 32);
             kernel = base < top ? vmapple_ram(vms, base, top - base) : NULL;
+            if (report) {
+                warn_report("vmapple: hand-off poll #%llu: CPU %d would need "
+                            "pc in [0x%" PRIx64 ", 0x%" PRIx64 ")",
+                            (unsigned long long)polls, cs->cpu_index, base, top);
+            }
             if (kernel && is_a64(e) && e->pc >= base && e->pc < top) {
                 env = e;
                 break;
