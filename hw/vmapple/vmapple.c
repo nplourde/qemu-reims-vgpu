@@ -958,6 +958,27 @@ int vmapple_nvram_geometry(void)
                             (len & INT32_MAX) == 1 ? "" : "s", val,
                             len & (uint32_t)0x80000000 ? ", top bit set" : "");
                 seen++;
+                /* MBOOT_NVRAM_BANK=0 forces the bank index, whatever it was.
+                 * The reason to try it: the tree says nvram-bank-count 2 and
+                 * nvram-bank-size 0x80000, which is two banks of 512 KiB, and
+                 * the nvram-proxy-data property it hands over is exactly
+                 * 0x80000 bytes - one bank - while naming the second one as
+                 * current. A handler that indexes its buffer by the current
+                 * bank reads past what it was given and finds it empty. */
+                const char *bank = getenv("MBOOT_NVRAM_BANK");
+                bool force_bank = bank && g_str_equal(*name,
+                                                      "nvram-current-bank");
+                if (force_bank && (len & INT32_MAX) == 4 &&
+                    val != (uint32_t)strtoul(bank, NULL, 0)) {
+                    stl_le_p(ram + at + 4,
+                             const_le32((uint32_t)strtoul(bank, NULL, 0)));
+                    warn_report("vmapple: gpa 0x%" PRIx64 " %s said 0x%x and "
+                                "now says 0x%x: if the handler indexes its "
+                                "512 KiB buffer by the current bank, it was "
+                                "reading past the end of it", from + (hit - ram),
+                                *name, val, (unsigned)strtoul(bank, NULL, 0));
+                    val = (uint32_t)strtoul(bank, NULL, 0);
+                }
                 if (fix && (len & INT32_MAX) == 4 && val == 0 &&
                     vmapple_nvram_geom[j].want) {
                     stl_le_p(ram + at + 4,
