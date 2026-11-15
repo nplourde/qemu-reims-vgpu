@@ -827,6 +827,42 @@ void vmapple_ncm_self_configure(void)
                     "renamed", base);
         return;
     }
+    /* And before concluding anything from a miss, look for the same names
+     * without the padding, and say where they are: whether the property stream
+     * is in memory at this moment at all is the question, and the answer is a
+     * handful of addresses. */
+    {
+        static const char probe2[] = VMAPPLE_NCM_GIVE;
+        uint64_t at = 0;
+        int found = 0;
+
+        while (found < 4) {
+            uint8_t *hit = memmem(ram + at, size - at, probe2,
+                                  sizeof probe2 - 1);
+            if (!hit) {
+                break;
+            }
+            at = hit - ram + sizeof probe2 - 1;
+            warn_report("vmapple: guest memory at gpa 0x%" PRIx64 " holds "
+                        "'%s'; the 16 bytes after it: %02x %02x %02x %02x "
+                        "%02x %02x %02x %02x %02x %02x %02x %02x %02x %02x "
+                        "%02x %02x",
+                        base + (at - (sizeof probe2 - 1)), probe2,
+                        hit[sizeof probe2 - 1], hit[sizeof probe2],
+                        hit[sizeof probe2 + 1], hit[sizeof probe2 + 2],
+                        hit[sizeof probe2 + 3], hit[sizeof probe2 + 4],
+                        hit[sizeof probe2 + 5], hit[sizeof probe2 + 6],
+                        hit[sizeof probe2 + 7], hit[sizeof probe2 + 8],
+                        hit[sizeof probe2 + 9], hit[sizeof probe2 + 10],
+                        hit[sizeof probe2 + 11], hit[sizeof probe2 + 12],
+                        hit[sizeof probe2 + 13], hit[sizeof probe2 + 14]);
+            found++;
+        }
+        warn_report("vmapple: '%s' in guest memory: %d occurrence%s before "
+                    "the padded search stops", probe2, found,
+                    found == 1 ? "" : "s");
+    }
+
     if (memmem(ram, size, need, sizeof need)) {
         warn_report("vmapple: the guest's memory already says %s, so nothing "
                     "is renamed", VMAPPLE_NCM_NEED);
