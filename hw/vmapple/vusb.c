@@ -339,12 +339,26 @@ static void vusb_link_drain(VMAppleVUSBState *d)
 #define VUSB_NCM_SCAN_TRIES 12
 #define VUSB_NCM_SCAN_GAP_MS 5000
 
+/* The NVRAM pass runs on the same schedule and for the same reason: it looks
+ * for property records, and the copy of the tree the running kernel reads does
+ * not exist until the guest has booted the ramdisk. Twice at most - once at the
+ * first scan, which is the firmware's tree, and once more when the live copy
+ * has appeared, because that is the copy the kernel's own NVRAM probe reads. */
+static int vusb_nvram_passes;
+
 static void vusb_ncm_scan_fire(void *opaque)
 {
     VMAppleVUSBState *d = opaque;
 
     bool live = false;
     int renamed = vmapple_ncm_self_configure(&live);
+
+    if (vusb_nvram_passes < (live ? 2 : 1)) {
+        vusb_nvram_passes++;
+        warn_report("vmapple-vusb: NVRAM pass %d: asking the device-tree copies "
+                    "what they say about the store", vusb_nvram_passes);
+        vmapple_nvram_geometry();
+    }
 
     /* Stop when the copy the running kernel reads has been renamed: that is the
      * one that changes anything (run 73 renamed only the firmware's copy and

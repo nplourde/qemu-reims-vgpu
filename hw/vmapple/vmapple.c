@@ -910,66 +910,105 @@ int vmapple_nvram_geometry(void)
 {
     VMAppleMachineState *vms = VMAPPLE_MACHINE(qdev_get_machine());
     bool fix = g_str_equal(getenv("MBOOT_NVRAM_FIX") ?: "", "1");
+    static unsigned calls;
+    bool all = (g_str_equal(getenv("MBOOT_NVRAM_ALL") ?: "", "1") &&
+                calls >= 2);
     int seen = 0, i, j;
 
-    for (i = 0; i < G_N_ELEMENTS(vmapple_ncm_where); i++) {
-        uint64_t from = vmapple_ncm_where[i].from;
-        uint64_t to = vmapple_ncm_where[i].to;
+    /* Searching all of guest memory costs 30 s or more with the main loop
+     * held, which is long enough for a guest driver to time out (run 60), so
+     * it is asked for separately and only ever on a later pass - by which the
+     * restore has either reached its NVRAM checkpoint or given up on it. What
+     * it is for: the two spans are where a tree copy has been seen, not the
+     * only place one can be, and a copy that declares a zero geometry would
+     * explain a probe that fails in a kernel whose other copies look fine. */
+    calls++;
+
+    for (i = 0; i < (all ? 1 : G_N_ELEMENTS(vmapple_ncm_where)); i++) {
+        uint64_t from = all ? vms->memmap[VMAPPLE_MEM].base :
+                              vmapple_ncm_where[i].from;
+        uint64_t to = all ? from + MACHINE(vms)->ram_size :
+                            vmapple_ncm_where[i].to;
         uint8_t *ram = vmapple_ram(vms, from, to - from), *hit;
-        uint64_t off = 0;
+        uint64_t off;
 
         if (!ram) {
             continue;
         }
         for (j = 0; j < G_N_ELEMENTS(vmapple_nvram_geom); j++) {
-            const char *want = vmapple_nvram_geom[j].name;
+            const char (*name)[sizeof vmapple_nvram_geom[j].name] =
+                &vmapple_nvram_geom[j].name;
+
             off = 0;
-            while ((hit = memmem(ram + off, (to - from) - off, want,
-                                 sizeof want)) != NULL) {
-                uint64_t at = (hit - ram) + sizeof want;
+            while ((hit = memmem(ram + off, (to - from) - off, *name,
+                                 sizeof *name)) != NULL) {
+                uint64_t at = (hit - ram) + sizeof *name;
                 uint32_t len = ldl_le_p(ram + at);
-                uint32_t val = ldl_le_p(ram + at + 4);
+                uint32_t val = at + 4 <= to - from ? ldl_le_p(ram + at + 4) : 0;
+
                 off = at;
-                warn_report("vmapple: gpa 0x%" PRIx64 " %s: length %" PRIu32
-                            "%s, value %" PRIu32 " (0x%" PRIx32 ")",
-                            from + (hit - ram), want, len & INT32_MAX,
-                            len & (uint32_t)0x80000000 ? " with the top bit set"
-                                                       : "", val, val);
+                warn_report("vmapple: gpa 0x%" PRIx64 " (%s): %s is %" PRId32
+                            " byte%s and says 0x%" PRIx32 "%s",
+                            from + (hit - ram),
+                            all ? "anywhere in guest memory" :
+                            (i == G_N_ELEMENTS(vmapple_ncm_where) - 1 ?
+                             "the span the running kernel's copy was seen in" :
+                             "the span the firmware's tree is built in"),
+                            *name, len & INT32_MAX,
+                            (len & INT32_MAX) == 1 ? "" : "s", val,
+                            len & (uint32_t)0x80000000 ? ", top bit set" : "");
                 seen++;
-                if (fix && val == 0 && vmapple_nvram_geom[j].want) {
+                if (fix && (len & INT32_MAX) == 4 && val == 0 &&
+                    vmapple_nvram_geom[j].want) {
                     stl_le_p(ram + at + 4,
                              const_le32(vmapple_nvram_geom[j].want));
-                    warn_report("vmapple: gpa 0x%" PRIx64 " %s now says %u: if "
-                                "this is the copy the kernel reads, its NVRAM "
-                                "geometry probe has something to build a store "
-                                "from", from + (hit - ram), want,
+                    warn_report("vmapple: gpa 0x%" PRIx64 " %s now says 0x%x: "
+                                "if this is the copy the kernel reads, its "
+                                "NVRAM probe has a geometry to build a store "
+                                "from", from + (hit - ram), *name,
                                 vmapple_nvram_geom[j].want);
                 }
             }
         }
         for (j = 0; j < G_N_ELEMENTS(vmapple_nvram_store); j++) {
+            const char (*name)[sizeof vmapple_nvram_store[j]] =
+                &vmapple_nvram_store[j];
+            char header[96] = "";
+
             off = 0;
-            while ((hit = memmem(ram + off, (to - from) - off,
-                                 vmapple_nvram_store[j],
-                                 sizeof vmapple_nvram_store[j])) != NULL) {
-                uint64_t at = (hit - ram) + sizeof vmapple_nvram_store[j];
+            while ((hit = memmem(ram + off, (to - from) - off, *name,
+                                 sizeof *name)) != NULL) {
+                uint64_t at = (hit - ram) + sizeof *name;
                 uint32_t len = ldl_le_p(ram + at);
+                uint64_t value = at + 4 + MIN(len & INT32_MAX, 24U);
+                int k;
+
+                for (k = 0; k < 24 && value + k < to - from; k++) {
+                    g_snprintf(header + strlen(header),
+                               sizeof header - strlen(header),
+                               "%s%02" PRIx8, k ? " " : "", ram[value + k]);
+                }
                 off = at;
-                warn_report("vmapple: gpa 0x%" PRIx64 " %s: length %" PRIu32
-                            "%s - the store itself, not its geometry",
-                            from + (hit - ram), vmapple_nvram_store[j],
-                            len & INT32_MAX,
-                            len & (uint32_t)0x80000000 ? " with the top bit set"
-                                                       : "");
+                warn_report("vmapple: gpa 0x%" PRIx64 " (%s): %s is %" PRId32
+                            " byte%s at 0x%" PRIx64 ", starting %s - the store "
+                            "itself, not its geometry", from + (hit - ram),
+                            all ? "anywhere in guest memory" :
+                            (i == G_N_ELEMENTS(vmapple_ncm_where) - 1 ?
+                             "the span the running kernel's copy was seen in" :
+                             "the span the firmware's tree is built in"),
+                            *name, len & INT32_MAX,
+                            (len & INT32_MAX) == 1 ? "" : "s",
+                            from + at + 4, len & INT32_MAX ? header : "(empty)");
                 seen++;
             }
         }
     }
 
     if (!seen) {
-        warn_report("vmapple: no padded NVRAM property name in the spans a "
-                    "device-tree copy has been seen in: the kernel's NVRAM "
-                    "probe will find nothing to build a store from");
+        warn_report("vmapple: no padded NVRAM property record in the spans a "
+                    "device-tree copy has been seen in: a kernel reading these "
+                    "copies has no geometry and no store to build a service "
+                    "from");
     }
     return seen;
 }
@@ -1021,10 +1060,15 @@ static void vmapple_handoff_poll(void *opaque)
     static uint64_t polls;
     bool report = ++polls % 5000 == 0 && polls <= 20000;
 
+    bool kernel_seen = false;
+
     CPU_FOREACH(cs) {
         CPUARMState *e = &ARM_CPU(cs)->env;
         uint16_t version = 0xffff;
 
+        if (is_a64(e) && e->pc >= 0xfffffe0000000000ULL) {
+            kernel_seen = true;
+        }
         args = vmapple_ram(vms, e->xregs[0], 0x70);
         if (args) {
             version = lduw_le_p(args + 2);
@@ -1054,11 +1098,29 @@ static void vmapple_handoff_poll(void *opaque)
     }
 
     if (!env) {
-        /* Still looking for the hand-off. Meanwhile, the one thing that can be
-         * done without catching it: once any vCPU is executing inside guest
-         * RAM, XNU is up, and the device-tree property the NCM driver wants can
-         * be renamed there and then - minutes before that driver starts. */
-        /* Still in iBoot */
+        /* A weaker test that does hold under TCG: some vCPU executing at a
+         * kernel virtual address means XNU is up. The hand-off itself is never
+         * caught - x0 holds boot_args for a single instruction, and a 1 ms
+         * sample never lands in that window, as the poll's own register dumps
+         * show - so nothing behind the hand-off has ever run in a run of this
+         * machine: not DoNotUseSEP, not the NCM rename, not the paravirtualized
+         * spin-wait patch. The property searches do not need the hand-off,
+         * because they search guest RAM by name rather than catching a moment,
+         * so run the NVRAM pass on the weaker test: once as soon as a kernel
+         * address is seen, and then once a minute of guest time, by which the
+         * ramdisk has had its own copy of the tree built. */
+        static int nvram_passes;
+
+        if (kernel_seen && nvram_passes < 3 &&
+            (nvram_passes == 0 || polls % 60000 == 0)) {
+            nvram_passes++;
+            warn_report("vmapple: NVRAM pass %d at poll #%llu: some vCPU is "
+                        "executing at a kernel address, so XNU is up and this "
+                        "is its device tree being read", nvram_passes,
+                        (unsigned long long)polls);
+            vmapple_nvram_geometry();
+        }
+        /* Still in iBoot, or in XNU with x0 somewhere else */
         timer_mod(vms->handoff, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) +
                   VMAPPLE_HANDOFF_POLL_MS);
         return;
