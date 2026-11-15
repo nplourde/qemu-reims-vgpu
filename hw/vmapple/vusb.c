@@ -320,7 +320,7 @@ static void vusb_link_drain(VMAppleVUSBState *d)
                         warn_report("vmapple: endpoint 0x%02x filled an NTB "
                                     "(signature at +%d): looking for the "
                                     "device-tree property now", ep, at);
-                        vmapple_ncm_self_configure();
+                        vmapple_ncm_self_configure(NULL);
                         break;
                     }
                 }
@@ -343,7 +343,20 @@ static void vusb_ncm_scan_fire(void *opaque)
 {
     VMAppleVUSBState *d = opaque;
 
-    if (vmapple_ncm_self_configure() == 0 && d->ncm_scan_tries > 1) {
+    bool live = false;
+    int renamed = vmapple_ncm_self_configure(&live);
+
+    /* Stop when the copy the running kernel reads has been renamed: that is the
+     * one that changes anything (run 73 renamed only the firmware's copy and
+     * the link stayed down, run 75 renamed both and it came up). Otherwise keep
+     * looking every five seconds: that copy appears only once the guest has
+     * booted the ramdisk, and a search costs tens of milliseconds. */
+    if (live) {
+        warn_report("vmapple-vusb: %d of the copies renamed there was the one "
+                    "the running kernel reads: that is the one that can bring "
+                    "the NCM link up", renamed);
+    }
+    if (!live && d->ncm_scan_tries > 1) {
         d->ncm_scan_tries--;
         timer_mod(d->ncm_scan, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) +
                   VUSB_NCM_SCAN_GAP_MS);

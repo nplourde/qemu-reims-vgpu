@@ -801,7 +801,13 @@ static const struct {
     { 0x8c000000, 0x90000000 },
 };
 
-int vmapple_ncm_self_configure(void)
+/*
+ * Renames it wherever it is found within those spans. *live is set, when the
+ * caller cares, if the copy in the span the running kernel reads was one of
+ * them: that is the copy worth waiting for, and the caller retries until it
+ * shows up rather than stopping at the first rename.
+ */
+int vmapple_ncm_self_configure(bool *live)
 {
     VMAppleMachineState *vms = VMAPPLE_MACHINE(qdev_get_machine());
     static const char need[32] = VMAPPLE_NCM_NEED;
@@ -811,6 +817,10 @@ int vmapple_ncm_self_configure(void)
     uint64_t span = MACHINE(vms)->ram_size;
     int patched = 0, started = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
     int i, last = all ? 1 : G_N_ELEMENTS(vmapple_ncm_where);
+
+    if (live) {
+        *live = false;
+    }
 
     for (i = 0; i < last; i++) {
         uint64_t from = all ? mem : vmapple_ncm_where[i].from;
@@ -835,6 +845,9 @@ int vmapple_ncm_self_configure(void)
                         "of its own", from + (off - sizeof give),
                         VMAPPLE_NCM_NEED, VMAPPLE_NCM_GIVE);
             patched++;
+            if (live && !all && i == G_N_ELEMENTS(vmapple_ncm_where) - 1) {
+                *live = true;
+            }
         }
     }
 
@@ -946,7 +959,7 @@ static void vmapple_handoff_poll(void *opaque)
     }
 
     vmapple_no_sep(vms, args);
-    vmapple_ncm_self_configure();
+    vmapple_ncm_self_configure(NULL);
     vmapple_skip_pac_waits(kernel, top - base);
 
     /* One hand-off per boot: the firmware asks once, and does not again. */

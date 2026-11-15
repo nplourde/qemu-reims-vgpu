@@ -23,7 +23,9 @@
 /* Rename the device-tree property the NCM data interface wants, searching
  * guest memory: see hw/vmapple/vmapple.c. Safe to call more than once; the
  * second call finds the property already there and says so. */
-/* Returns how many copies of the property were renamed. */
-int vmapple_ncm_self_configure(void);
+/* Renames the property everywhere it is found in the spans it has been seen
+ * in; returns how many copies were renamed and, through live, whether one of
+ * them was the copy the running kernel reads (hw/vmapple/vmapple.c). */
+int vmapple_ncm_self_configure(bool *live);
 
 #endif /* HW_VMAPPLE_VMAPPLE_H */
