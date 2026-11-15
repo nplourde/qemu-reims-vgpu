@@ -23,6 +23,10 @@
 #include "hw/core/sysbus.h"
 #include "qapi/error.h"
 
+/* One shot per USB session: scan guest memory once the guest's own device
+ * driver has started moving data. See vmapple_ncm_self_configure. */
+static bool vusb_scan_for_ncm_property;
+
 static void vusb_msg_free(gpointer p)
 {
     VMAppleVUSBMsg *m = p;
@@ -76,11 +80,12 @@ static void vusb_drop_queue(GQueue *q)
 void vusb_set_online(VMAppleVUSBState *d, bool on)
 {
     if (on) {
-        /* The guest's USB device stack is up and has taken the port: XNU is
-         * running, its device tree is where it will stay, and the NCM data
-         * interface has not started yet - the only moment this machine can
-         * both observe and act before that driver reads its properties. */
-        vmapple_ncm_self_configure();
+        /* The port is taken, but that is not when the guest's NCM description
+         * exists: it composes that later (docs/RESTORE-ATTEMPT.md). Wait for
+         * the first completion on an endpoint that is not the control one -
+         * the driver only moves data once it has configured something, and the
+         * property it read to decide that is in memory by then. */
+        vusb_scan_for_ncm_property = true;
     }
     assert(bql_locked());
 
@@ -287,6 +292,42 @@ static void vusb_link_drain(VMAppleVUSBState *d)
         n = vusb_next_response(d, 0xff, &type, &ep, buf, VUSB_FRAME_MAX);
         if (!type) {
             return;
+        }
+        /* The first completion on an endpoint other than the control one is
+         * DFU's - endpoint 4, minutes before the restore ramdisk exists at
+         * all, which is why testing for that found no property name anywhere
+         * in 4 GiB. What matters is the first frame the guest's NCM data
+         * interface has filled: an NTB begins with a 16-byte header whose
+         * signature sits at one of a few offsets, and seeing one says the
+         * driver is up and its description is in memory.
+         *
+         * That may be later than the driver read the property this looks for.
+         * Whether it is a question about start() or about every configuration
+         * latch is answered by what happens next: the bridge changes the
+         * configuration again afterwards, and a driver that reads on each
+         * latch will read the new name then. */
+        if (vusb_scan_for_ncm_property && n >= 16) {
+            static const char *const ntb[] = { "NCMH", "NCM0", "NTB16", "NTB64",
+                                               "NCM" };
+            int at;
+
+            for (at = 0; at < 4; at++) {
+                int i;
+
+                for (i = 0; i < 5; i++) {
+                    if (!memcmp(buf + at, ntb[i], strlen(ntb[i]))) {
+                        vusb_scan_for_ncm_property = false;
+                        warn_report("vmapple: endpoint 0x%02x filled an NTB "
+                                    "(signature at +%d): looking for the "
+                                    "device-tree property now", ep, at);
+                        vmapple_ncm_self_configure();
+                        break;
+                    }
+                }
+                if (!vusb_scan_for_ncm_property) {
+                    break;
+                }
+            }
         }
         vusb_link_send(d, VUSB_FRAME_RSP, type, ep, buf, n);
     }
