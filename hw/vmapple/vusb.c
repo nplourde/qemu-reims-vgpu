@@ -333,9 +333,23 @@ static void vusb_link_drain(VMAppleVUSBState *d)
     }
 }
 
+/* Retried, because the copy that matters does not exist the moment the ramdisk
+ * starts going across: the guest has to boot it first. Cheap enough to try
+ * often - tens of milliseconds over the spans it is looked for in. */
+#define VUSB_NCM_SCAN_TRIES 12
+#define VUSB_NCM_SCAN_GAP_MS 5000
+
 static void vusb_ncm_scan_fire(void *opaque)
 {
-    vmapple_ncm_self_configure();
+    VMAppleVUSBState *d = opaque;
+
+    if (vmapple_ncm_self_configure() == 0 && d->ncm_scan_tries > 1) {
+        d->ncm_scan_tries--;
+        timer_mod(d->ncm_scan, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) +
+                  VUSB_NCM_SCAN_GAP_MS);
+    } else {
+        d->ncm_scan_tries = 0;
+    }
 }
 
 static void vusb_link_frame(VMAppleVUSBState *d, uint8_t kind, uint8_t subtype,
@@ -356,8 +370,9 @@ static void vusb_link_frame(VMAppleVUSBState *d, uint8_t kind, uint8_t subtype,
             return;
         }
         vusb_scan_for_ncm_property = false;
+        d->ncm_scan_tries = VUSB_NCM_SCAN_TRIES;
         if (delay <= 0) {
-            vmapple_ncm_self_configure();
+            vusb_ncm_scan_fire(d);
             return;
         }
         warn_report("vmapple-vusb: the bridge says the restore ramdisk has "
@@ -477,6 +492,7 @@ static void vusb_instance_init(Object *obj)
     VMAppleVUSBState *d = VMAPPLE_VUSB(obj);
 
     d->ncm_scan = timer_new_ms(QEMU_CLOCK_VIRTUAL, vusb_ncm_scan_fire, d);
+    d->ncm_scan_tries = 0;
     g_queue_init(&d->requests);
     g_queue_init(&d->responses);
     d->rx = g_byte_array_new();

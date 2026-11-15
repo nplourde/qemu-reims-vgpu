@@ -107,6 +107,7 @@ struct VMAppleVUSBState {
     /* True while some code of the guest holds the port open. */
     bool online;
     QEMUTimer *ncm_scan;   /* the ramdisk went in: search for a property */
+    int ncm_scan_tries;    /* how many more times that search will be tried */
     /* True while the boot ROM's front-end owns it; false once the kernel's
      * driver has taken the port, whose buffers the ROM may no longer touch. */
     bool rom_frontend_on;

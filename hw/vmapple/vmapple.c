@@ -776,119 +776,83 @@ static void vmapple_no_sep(VMAppleMachineState *vms, uint8_t *args)
 #define VMAPPLE_NCM_GIVE "ncm-control-ecid-mac"
 
 /*
- * Give the USB device the device-tree property its NCM driver wants.
+ * Where to look, and why not everywhere.
  *
- * The NCM data interface raises its link only when both bits of its state word
- * are set: one by the USB alternate setting, one by IOKit calling enable() on
- * the published interface (docs/RESTORE-ATTEMPT.md, "what link-up actually
- * requires"). Nothing in a restore ramdisk publishes and enables that
- * interface, so the second bit never arrives, and every frame the host writes
- * into a receive buffer the guest posted is dropped without a trace.
+ * The padded property record has been found in two kinds of place. The stream
+ * the firmware builds moves about between boots - gpa 0x78e6b6bc, 0x789bb6b0
+ * and 0x77f2b6bc in runs 73, 75 and 76 - and there is one copy of it in the
+ * kernelcache's strings, which is a C string and never matches a search for a
+ * name padded to its full 32 bytes. The other is a copy high in memory, at
+ * 0x8ec0ab28 in both runs that looked there: and that one is what matters,
+ * because renaming only the firmware's stream changed nothing at all (run 73)
+ * while renaming both brought the link up (run 75).
  *
- * The guest's tree describes its USB device with ncm-self-name,
- * ncm-self-name-unit, ncm-interrupt-ep-disabled and ncm-control-ecid-mac, and
- * not with ncm-self-configure, the property that lets the driver configure -
- * and so enable - a network interface of its own. A property name is a 32-byte
- * NUL-padded field, so the one it lacks is obtained by renaming one it does
- * not need: both names fit, the value is already 1, and the tree's size,
- * structure and the length the boot arguments claim are untouched.
- *
- * This looks through the whole of guest memory rather than at the tree the
- * boot arguments point at, because those arguments are never observed: the
- * hand-off that would have read them is a race TCG cannot win (patch 0019 and
- * the note in docs/). A property name padded to a full 32 bytes is a narrow
- * enough pattern to find by itself - the kext's own copy of the same name is a
- * C string, terminated immediately and followed by other text, not by 12
- * bytes of padding - and patching every copy is the point, since which copy
- * XNU reads is a question with more than one answer.
- *
- * It runs once, when a vCPU is first seen inside guest RAM: after XNU starts,
- * which is earlier than any USB gadget the restore will enumerate by minutes,
- * and the driver reads these properties when it starts, not when it was
- * matched. The scan holds the lock for as long as searching 4 GiB takes, so it
- * says how long that was.
+ * Searching spans of 80 and 64 MiB costs a fraction of a second. Searching all
+ * of guest memory cost 30-37 s, once per run, with the main loop held - and it
+ * runs while the guest is booting the ramdisk whose USB driver has been seen to
+ * give up when the emulator goes quiet for long (run 60), which is the most
+ * likely reason run 76 never presented its NCM interface. MBOOT_NCM_SCAN_ALL=1
+ * asks for the slow version; that is how the two spans were found.
  */
-#define VMAPPLE_NCM_NEED "ncm-self-configure"
-#define VMAPPLE_NCM_GIVE "ncm-control-ecid-mac"
+static const struct {
+    uint64_t from, to;
+} vmapple_ncm_where[] = {
+    { 0x76000000, 0x7b000000 },
+    { 0x8c000000, 0x90000000 },
+};
 
-void vmapple_ncm_self_configure(void)
+int vmapple_ncm_self_configure(void)
 {
     VMAppleMachineState *vms = VMAPPLE_MACHINE(qdev_get_machine());
     static const char need[32] = VMAPPLE_NCM_NEED;
     static const char give[32] = VMAPPLE_NCM_GIVE;
-    uint64_t base = vms->memmap[VMAPPLE_MEM].base;
-    uint64_t size = MACHINE(vms)->ram_size, off = 0;
+    bool all = g_str_equal(getenv("MBOOT_NCM_SCAN_ALL") ?: "", "1");
+    uint64_t mem = vms->memmap[VMAPPLE_MEM].base;
+    uint64_t span = MACHINE(vms)->ram_size;
     int patched = 0, started = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
-    uint8_t *ram = vmapple_ram(vms, base, size);
+    int i, last = all ? 1 : G_N_ELEMENTS(vmapple_ncm_where);
 
-    if (!ram) {
-        warn_report("vmapple: guest memory at gpa 0x%" PRIx64 " is not mapped "
-                    "in this process, so no device-tree property can be "
-                    "renamed", base);
-        return;
-    }
-    /* And before concluding anything from a miss, look for the same names
-     * without the padding, and say where they are: whether the property stream
-     * is in memory at this moment at all is the question, and the answer is a
-     * handful of addresses. */
-    {
-        static const char probe2[] = VMAPPLE_NCM_GIVE;
-        uint64_t at = 0;
-        int found = 0;
+    for (i = 0; i < last; i++) {
+        uint64_t from = all ? mem : vmapple_ncm_where[i].from;
+        uint64_t to = all ? mem + span : vmapple_ncm_where[i].to;
+        uint8_t *ram = vmapple_ram(vms, from, to - from), *hit;
+        uint64_t off = 0;
 
-        while (found < 4) {
-            uint8_t *hit = memmem(ram + at, size - at, probe2,
-                                  sizeof probe2 - 1);
-            if (!hit) {
-                break;
-            }
-            at = hit - ram + sizeof probe2 - 1;
-            warn_report("vmapple: guest memory at gpa 0x%" PRIx64 " holds "
-                        "'%s'; the 16 bytes after it: %02x %02x %02x %02x "
-                        "%02x %02x %02x %02x %02x %02x %02x %02x %02x %02x "
-                        "%02x %02x",
-                        base + (at - (sizeof probe2 - 1)), probe2,
-                        hit[sizeof probe2 - 1], hit[sizeof probe2],
-                        hit[sizeof probe2 + 1], hit[sizeof probe2 + 2],
-                        hit[sizeof probe2 + 3], hit[sizeof probe2 + 4],
-                        hit[sizeof probe2 + 5], hit[sizeof probe2 + 6],
-                        hit[sizeof probe2 + 7], hit[sizeof probe2 + 8],
-                        hit[sizeof probe2 + 9], hit[sizeof probe2 + 10],
-                        hit[sizeof probe2 + 11], hit[sizeof probe2 + 12],
-                        hit[sizeof probe2 + 13], hit[sizeof probe2 + 14]);
-            found++;
+        if (!ram) {
+            warn_report("vmapple: gpa 0x%" PRIx64 "-0x%" PRIx64 " is not mapped "
+                        "in this process, so nothing in it can be renamed",
+                        from, to);
+            continue;
         }
-        warn_report("vmapple: '%s' in guest memory: %d occurrence%s before "
-                    "the padded search stops", probe2, found,
-                    found == 1 ? "" : "s");
-    }
-
-    if (memmem(ram, size, need, sizeof need)) {
-        warn_report("vmapple: the guest's memory already says %s, so nothing "
-                    "is renamed", VMAPPLE_NCM_NEED);
-        return;
-    }
-
-    for (;;) {
-        uint8_t *hit = memmem(ram + off, size - off, give, sizeof give);
-        if (!hit) {
-            break;
+        while ((hit = memmem(ram + off, (to - from) - off, give,
+                             sizeof give)) != NULL) {
+            off = (hit - ram) + sizeof give;
+            memset(hit, 0, sizeof give);
+            memcpy(hit, need, sizeof need);
+            warn_report("vmapple: gpa 0x%" PRIx64 " now says %s=1 for the "
+                        "guest's USB device, in place of %s: its NCM data "
+                        "interface can configure and enable a network interface "
+                        "of its own", from + (off - sizeof give),
+                        VMAPPLE_NCM_NEED, VMAPPLE_NCM_GIVE);
+            patched++;
         }
-        off = (hit - ram) + sizeof give;
-        memset(hit, 0, 32);
-        memcpy(hit, need, sizeof need);
-        warn_report("vmapple: guest memory at gpa 0x%" PRIx64 " now says "
-                    "%s=1 for its USB device, in place of %s: the NCM data "
-                    "interface can configure and enable a network interface "
-                    "of its own", base + (off - sizeof give), VMAPPLE_NCM_NEED,
-                    VMAPPLE_NCM_GIVE);
-        patched++;
     }
 
-    warn_report("vmapple: searching 0x%" PRIx64 " bytes of guest memory for a "
-                "device-tree property name %s %d in %d ms", size,
-                patched ? "found and renamed" : "found not", patched,
-                qemu_clock_get_ms(QEMU_CLOCK_REALTIME) - started);
+    if (patched) {
+        warn_report("vmapple: renamed the device-tree property the guest's NCM "
+                    "data interface wants in %d place%s in %" PRId64 " ms",
+                    patched,
+                    patched == 1 ? "" : "s",
+                    qemu_clock_get_ms(QEMU_CLOCK_REALTIME) - started);
+    } else {
+        warn_report("vmapple: no padded device-tree property name %s in %s "
+                    "(%" PRId64 " ms): either the guest has not built it yet "
+                    "or it already says %s", VMAPPLE_NCM_GIVE,
+                    all ? "all of guest memory" : "the spans it has been seen "
+                    "in", qemu_clock_get_ms(QEMU_CLOCK_REALTIME) - started,
+                    VMAPPLE_NCM_NEED);
+    }
+    return patched;
 }
 
 #ifndef CONFIG_HVF
