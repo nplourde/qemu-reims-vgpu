@@ -775,85 +775,84 @@ static void vmapple_no_sep(VMAppleMachineState *vms, uint8_t *args)
 #define VMAPPLE_NCM_NEED "ncm-self-configure"
 #define VMAPPLE_NCM_GIVE "ncm-control-ecid-mac"
 
-static void vmapple_ncm_self_configure(VMAppleMachineState *vms, uint8_t *args)
+/*
+ * Give the USB device the device-tree property its NCM driver wants.
+ *
+ * The NCM data interface raises its link only when both bits of its state word
+ * are set: one by the USB alternate setting, one by IOKit calling enable() on
+ * the published interface (docs/RESTORE-ATTEMPT.md, "what link-up actually
+ * requires"). Nothing in a restore ramdisk publishes and enables that
+ * interface, so the second bit never arrives, and every frame the host writes
+ * into a receive buffer the guest posted is dropped without a trace.
+ *
+ * The guest's tree describes its USB device with ncm-self-name,
+ * ncm-self-name-unit, ncm-interrupt-ep-disabled and ncm-control-ecid-mac, and
+ * not with ncm-self-configure, the property that lets the driver configure -
+ * and so enable - a network interface of its own. A property name is a 32-byte
+ * NUL-padded field, so the one it lacks is obtained by renaming one it does
+ * not need: both names fit, the value is already 1, and the tree's size,
+ * structure and the length the boot arguments claim are untouched.
+ *
+ * This looks through the whole of guest memory rather than at the tree the
+ * boot arguments point at, because those arguments are never observed: the
+ * hand-off that would have read them is a race TCG cannot win (patch 0019 and
+ * the note in docs/). A property name padded to a full 32 bytes is a narrow
+ * enough pattern to find by itself - the kext's own copy of the same name is a
+ * C string, terminated immediately and followed by other text, not by 12
+ * bytes of padding - and patching every copy is the point, since which copy
+ * XNU reads is a question with more than one answer.
+ *
+ * It runs once, when a vCPU is first seen inside guest RAM: after XNU starts,
+ * which is earlier than any USB gadget the restore will enumerate by minutes,
+ * and the driver reads these properties when it starts, not when it was
+ * matched. The scan holds the lock for as long as searching 4 GiB takes, so it
+ * says how long that was.
+ */
+#define VMAPPLE_NCM_NEED "ncm-self-configure"
+#define VMAPPLE_NCM_GIVE "ncm-control-ecid-mac"
+
+static void vmapple_ncm_self_configure(VMAppleMachineState *vms)
 {
     static const char need[32] = VMAPPLE_NCM_NEED;
     static const char give[32] = VMAPPLE_NCM_GIVE;
-    uint64_t pa = ldq_le_p(args + 0x60) - ldq_le_p(args + 8) +
-                  ldq_le_p(args + 16);
-    uint64_t len = ldl_le_p(args + 0x68);
-    uint8_t *dt = vmapple_ram(vms, pa, len);
-    uint8_t *hit;
+    uint64_t base = vms->memmap[VMAPPLE_MEM].base;
+    uint64_t size = MACHINE(vms)->ram_size, off = 0;
+    int patched = 0, started = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
+    uint8_t *ram = vmapple_ram(vms, base, size);
 
-    warn_report("vmapple: device tree at gpa 0x%" PRIx64 " is %s: 0x%" PRIx64
-                " bytes claimed, %d bytes reachable", pa, dt ? "mapped" : "not mapped",
-                len, dt ? (int)len : 0);
-
-    if (!dt) {
-        warn_report("vmapple: the device tree at 0x%" PRIx64 " (0x%" PRIx64
-                    " bytes) is not RAM this process can reach", pa, len);
+    if (!ram) {
+        warn_report("vmapple: guest memory at gpa 0x%" PRIx64 " is not mapped "
+                    "in this process, so no device-tree property can be "
+                    "renamed", base);
+        return;
+    }
+    if (memmem(ram, size, need, sizeof need)) {
+        warn_report("vmapple: the guest's memory already says %s, so nothing "
+                    "is renamed", VMAPPLE_NCM_NEED);
         return;
     }
 
-    hit = memmem(dt, len, give, sizeof give);
-    if (!hit) {
-        /* Either the tree XNU is given is not the one the guest ends up with,
-         * or the property is named something else there. Say which, because
-         * only the guest knows, and this is the one chance to ask it without
-         * paying for a memory dump. */
-        warn_report("vmapple: the device tree XNU is given (gpa 0x%" PRIx64 ", "
-                    "0x%" PRIx64 " bytes) has no property named %s; "
-                    "%s %s in it", pa, len, VMAPPLE_NCM_GIVE,
-                    memmem(dt, len, need, sizeof need) ? "it does have" : "no",
-                    VMAPPLE_NCM_NEED);
-        return;
+    for (;;) {
+        uint8_t *hit = memmem(ram + off, size - off, give, sizeof give);
+        if (!hit) {
+            break;
+        }
+        off = (hit - ram) + sizeof give;
+        memset(hit, 0, 32);
+        memcpy(hit, need, sizeof need);
+        warn_report("vmapple: guest memory at gpa 0x%" PRIx64 " now says "
+                    "%s=1 for its USB device, in place of %s: the NCM data "
+                    "interface can configure and enable a network interface "
+                    "of its own", base + (off - sizeof give), VMAPPLE_NCM_NEED,
+                    VMAPPLE_NCM_GIVE);
+        patched++;
     }
 
-    memset(hit, 0, 32);
-    memcpy(hit, need, sizeof need);
-    warn_report("vmapple: the guest's device tree at gpa 0x%" PRIx64 " now says "
-                "%s=1 for its USB device, in place of %s, so that the NCM data "
-                "interface can configure and enable a network interface of its "
-                "own", pa, VMAPPLE_NCM_NEED, VMAPPLE_NCM_GIVE);
+    warn_report("vmapple: searching 0x%" PRIx64 " bytes of guest memory for a "
+                "device-tree property name %s %d in %d ms", size,
+                patched ? "found and renamed" : "found not", patched,
+                qemu_clock_get_ms(QEMU_CLOCK_REALTIME) - started);
 }
-
-#ifdef CONFIG_HVF
-static bool vmapple_exec_fault(CPUState *cpu, hwaddr ipa)
-{
-    VMAppleMachineState *vms = VMAPPLE_MACHINE(qdev_get_machine());
-    uint64_t x0, base = 0, top = 0;
-    uint8_t *args, *kernel;
-
-    if (!vmapple_ram(vms, ipa, 1)) {
-        return false;
-    }
-    /* XNU's boot_args, version 2: physBase and topOfKernelData */
-    assert_hvf_ok(hv_vcpu_get_reg(cpu->accel->fd, HV_REG_X0, &x0));
-    args = vmapple_ram(vms, x0, 0x70);
-    if (args && lduw_le_p(args + 2) == 2) {
-        base = ldq_le_p(args + 16);
-        top = ldq_le_p(args + 32);
-    }
-    kernel = vmapple_ram(vms, base, top - base);
-    if (ipa < base || ipa >= top || !kernel) {
-        /* Still in iBoot */
-        assert_hvf_ok(hv_vm_protect(ipa & qemu_real_host_page_mask(),
-                                    qemu_real_host_page_size(),
-                                    HV_MEMORY_READ | HV_MEMORY_WRITE |
-                                    HV_MEMORY_EXEC));
-        return true;
-    }
-    vmapple_no_sep(vms, args);
-    vmapple_ncm_self_configure(vms, args);
-    vmapple_skip_pac_waits(kernel, top - base);
-    hvf_arm_exec_fault = NULL;
-    assert_hvf_ok(hv_vm_protect(vms->memmap[VMAPPLE_MEM].base,
-                                MACHINE(vms)->ram_size,
-                                HV_MEMORY_READ | HV_MEMORY_WRITE |
-                                HV_MEMORY_EXEC));
-    return true;
-}
-#endif /* CONFIG_HVF */
 
 #ifndef CONFIG_HVF
 /*
@@ -874,6 +873,12 @@ static bool vmapple_exec_fault(CPUState *cpu, hwaddr ipa)
  * are idempotent and cost nothing once applied, and neither is large.
  */
 #define VMAPPLE_HANDOFF_POLL_MS 1
+
+/* Once the guest is running under XNU, look for the device-tree property the
+ * NCM data interface wants. See vmapple_ncm_self_configure for why the search
+ * is over memory rather than at the tree the boot arguments name, and why
+ * "after XNU started" is early enough to matter. */
+static bool vmapple_ncm_scanned;
 
 static void vmapple_handoff_poll(void *opaque)
 {
@@ -935,6 +940,23 @@ static void vmapple_handoff_poll(void *opaque)
     }
 
     if (!env) {
+        /* Still looking for the hand-off. Meanwhile, the one thing that can be
+         * done without catching it: once any vCPU is executing inside guest
+         * RAM, XNU is up, and the device-tree property the NCM driver wants can
+         * be renamed there and then - minutes before that driver starts. */
+        if (!vmapple_ncm_scanned) {
+            CPU_FOREACH(cs) {
+                CPUARMState *e = &ARM_CPU(cs)->env;
+                uint64_t ram = vms->memmap[VMAPPLE_MEM].base;
+
+                if (is_a64(e) && e->pc >= ram &&
+                    e->pc < ram + MACHINE(vms)->ram_size) {
+                    vmapple_ncm_scanned = true;
+                    vmapple_ncm_self_configure(vms);
+                    break;
+                }
+            }
+        }
         /* Still in iBoot */
         timer_mod(vms->handoff, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) +
                   VMAPPLE_HANDOFF_POLL_MS);
@@ -942,7 +964,7 @@ static void vmapple_handoff_poll(void *opaque)
     }
 
     vmapple_no_sep(vms, args);
-    vmapple_ncm_self_configure(vms, args);
+    vmapple_ncm_self_configure(vms);
     vmapple_skip_pac_waits(kernel, top - base);
 
     /* One hand-off per boot: the firmware asks once, and does not again. */
