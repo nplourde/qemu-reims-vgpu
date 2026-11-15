@@ -752,6 +752,71 @@ static void vmapple_no_sep(VMAppleMachineState *vms, uint8_t *args)
     stl_le_p(args + 0x68, MAX(len, end + size));
 }
 
+/*
+ * The restore's own device tree describes the virtual USB device with four NCM
+ * properties - ncm-self-name, ncm-self-name-unit, ncm-interrupt-ep-disabled and
+ * ncm-control-ecid-mac - and not the one that lets the driver configure, and so
+ * enable, a network interface of its own: ncm-self-configure. That matters
+ * because the NCM driver raises its link only when both bits of its state word
+ * are set, one by the USB alternate setting and one by IOKit calling enable()
+ * on the published interface (docs/RESTORE-ATTEMPT.md, "what link-up actually
+ * requires"): with nothing in the guest publishing and enabling that interface,
+ * the second bit never arrives and every frame the host writes into a receive
+ * buffer the guest posted is dropped without a trace, which is exactly what a
+ * restore run looks like from the host.
+ *
+ * A property is a 32-byte name, so this is done by renaming a property the
+ * restore does not need into the one it lacks: both names fit in the field, the
+ * value is already 1, and the tree's size, structure and length in the boot
+ * arguments are untouched. Doing it to the tree in memory rather than to the
+ * tree the guest was sent is the lesson of vmapple_no_sep(): they are not the
+ * same bytes, and the copy in memory is the one XNU reads.
+ */
+#define VMAPPLE_NCM_NEED "ncm-self-configure"
+#define VMAPPLE_NCM_GIVE "ncm-control-ecid-mac"
+
+static void vmapple_ncm_self_configure(VMAppleMachineState *vms, uint8_t *args)
+{
+    static const char need[32] = VMAPPLE_NCM_NEED;
+    static const char give[32] = VMAPPLE_NCM_GIVE;
+    uint64_t pa = ldq_le_p(args + 0x60) - ldq_le_p(args + 8) +
+                  ldq_le_p(args + 16);
+    uint64_t len = ldl_le_p(args + 0x68);
+    uint8_t *dt = vmapple_ram(vms, pa, len);
+    uint8_t *hit;
+
+    warn_report("vmapple: device tree at gpa 0x%" PRIx64 " is %s: 0x%" PRIx64
+                " bytes claimed, %d bytes reachable", pa, dt ? "mapped" : "not mapped",
+                len, dt ? (int)len : 0);
+
+    if (!dt) {
+        warn_report("vmapple: the device tree at 0x%" PRIx64 " (0x%" PRIx64
+                    " bytes) is not RAM this process can reach", pa, len);
+        return;
+    }
+
+    hit = memmem(dt, len, give, sizeof give);
+    if (!hit) {
+        /* Either the tree XNU is given is not the one the guest ends up with,
+         * or the property is named something else there. Say which, because
+         * only the guest knows, and this is the one chance to ask it without
+         * paying for a memory dump. */
+        warn_report("vmapple: the device tree XNU is given (gpa 0x%" PRIx64 ", "
+                    "0x%" PRIx64 " bytes) has no property named %s; "
+                    "%s %s in it", pa, len, VMAPPLE_NCM_GIVE,
+                    memmem(dt, len, need, sizeof need) ? "it does have" : "no",
+                    VMAPPLE_NCM_NEED);
+        return;
+    }
+
+    memset(hit, 0, 32);
+    memcpy(hit, need, sizeof need);
+    warn_report("vmapple: the guest's device tree at gpa 0x%" PRIx64 " now says "
+                "%s=1 for its USB device, in place of %s, so that the NCM data "
+                "interface can configure and enable a network interface of its "
+                "own", pa, VMAPPLE_NCM_NEED, VMAPPLE_NCM_GIVE);
+}
+
 #ifdef CONFIG_HVF
 static bool vmapple_exec_fault(CPUState *cpu, hwaddr ipa)
 {
@@ -779,6 +844,7 @@ static bool vmapple_exec_fault(CPUState *cpu, hwaddr ipa)
         return true;
     }
     vmapple_no_sep(vms, args);
+    vmapple_ncm_self_configure(vms, args);
     vmapple_skip_pac_waits(kernel, top - base);
     hvf_arm_exec_fault = NULL;
     assert_hvf_ok(hv_vm_protect(vms->memmap[VMAPPLE_MEM].base,
@@ -836,6 +902,7 @@ static void vmapple_handoff_poll(void *opaque)
     }
 
     vmapple_no_sep(vms, args);
+    vmapple_ncm_self_configure(vms, args);
     vmapple_skip_pac_waits(kernel, top - base);
 
     /* One hand-off per boot: the firmware asks once, and does not again. */
