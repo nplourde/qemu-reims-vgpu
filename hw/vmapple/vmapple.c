@@ -997,6 +997,23 @@ static bool nvram_armed;
  * armed the pass. */
 static size_t nvram_reported_slack, nvram_reported_have, nvram_reported_insert;
 static size_t nvram_reported_rec, nvram_reported_walk;
+/* The tree that wanted a store record and could not have one yet: gpa of its
+ * first u32. Run 144 is the reason this exists. The pass sweeps the kernel's
+ * span before the firmware's, the copy the restore uploaded sits in the first,
+ * and iBoot's only real store - the 524288 byte nvram-proxy-data record that is
+ * the model for the append - sits in the second. Every time the pass walked the
+ * uploaded tree and printed "993912 bytes of zero follow the tree", there was
+ * nothing to put into them yet; by the time the store had been found, the sweep
+ * was two minutes from coming back. So the wish is remembered and granted on
+ * the next window that contains it, which costs one extra sweep at the 500 ms
+ * gap and nothing at all when the model happens to be found first. */
+static uint64_t nvram_pending_tree;
+/* How many times explain has reported, at file scope so that arming can zero
+ * it: run 145 printed four reports and then went silent about the copy at
+ * gpa 0x8ec00000 for the rest of a ten minute restore, because the budget had
+ * been spent during the pre-bootx sweeps over the firmware's own tree - on the
+ * very trees whose copies the upload later replaced. */
+static int nvram_explained;
 
 /* The whole record, not just its beginning: the 32-byte name field, the length
  * word and the value, exactly as iBoot's own tree lays them out. MBOOT_NVRAM_V3
@@ -1161,7 +1178,7 @@ static bool nvram_grow_tree(uint8_t *ram, size_t len, const char *node,
 
 
 
-    if (!nvram_rec_len) {
+    if (nvram_rec_len < 0x1000) {
         if (nvram_reported_rec++ < 4) {
             warn_report("vmapple: gpa 0x%" PRIx64 ": asked to append a store "
                         "record to a tree, but no store record has been found "
@@ -1235,18 +1252,16 @@ static bool nvram_grow_tree(uint8_t *ram, size_t len, const char *node,
  * itself happens, because this pass is the only moment the tree is known to be
  * complete. */
 static void nvram_explain(uint8_t *ram, size_t len, size_t rec, uint64_t from,
-                          const char *where)
+                          const char *where, size_t hit)
 {
-    static int explained;
     struct nvram_tree t = { 0 };
     size_t base = rec & ~(size_t)(0x1000 - 1);
     size_t o = base;
     size_t slack = 0;
 
-    if (explained >= 6 || base + 8 > len) {
+    if (nvram_explained++ >= 12 || base + 8 > len) {
         return;
     }
-    explained++;
     if (!nvram_walk_node(ram, len, &o, "chosen", "nvram-proxy-data", &t)) {
         warn_report("vmapple: gpa 0x%" PRIx64 ": walking the device tree that "
                     "holds the record at gpa 0x%" PRIx64 " stopped at gpa 0x%"
@@ -1256,6 +1271,29 @@ static void nvram_explain(uint8_t *ram, size_t len, size_t rec, uint64_t from,
                     from + base, from + rec, from + t.fail, t.fail_name,
                     t.fail_raw);
         return;
+    }
+    /* The record this pass was called for is also where the model comes from,
+     * if it is a store at all: name field, length word and value, fetched by
+     * guest physical address because a 512 KiB value does not stay inside the
+     * 2 MiB window that found it. Run 142 showed what happens without this:
+     * explain visited gpa 0x8ec00000 six times after bootx, each time finding
+     * a complete tree and 993912 bytes of slack to grow it into, and each time
+     * nvram_rec_len was still 0 because the kernel's span is swept before the
+     * firmware's and the only real store this boot has sits in the firmware's -
+     * so every one of those visits printed its report and appended nothing. */
+    if (!nvram_rec_len) {
+        uint32_t rlen = ldl_le_p(ram + rec) & INT32_MAX;
+
+        if (rlen >= 0x1000 && rlen <= sizeof nvram_rec - 36) {
+            uint8_t *whole = vmapple_ram(VMAPPLE_MACHINE(qdev_get_machine()),
+                                        from + hit + 36, rlen);
+
+            if (whole) {
+                memcpy(nvram_rec, ram + hit, 36);
+                memcpy(nvram_rec + 36, whole, rlen);
+                nvram_rec_len = 36 + rlen;
+            }
+        }
     }
     while (o + slack < len && !ram[o + slack]) {
         slack++;
@@ -1283,11 +1321,35 @@ static void nvram_explain(uint8_t *ram, size_t len, size_t rec, uint64_t from,
      * time the tree was known complete, the sweep had moved past it and would
      * not come back for minutes. Growing the tree in the pass that proves it is
      * complete is what closes that gap. */
-    if (nvram_armed && slack >= nvram_rec_len) {
+    if (!nvram_armed) {
+        return;
+    }
+    if (nvram_rec_len < 0x1000) {
+        nvram_pending_tree = from + base;
+        if (nvram_reported_rec++ < 4) {
+            warn_report("vmapple: gpa 0x%" PRIx64 ": this tree has %zu bytes of "
+                        "slack to grow into but the store model has not been "
+                        "found yet - the kernel's span is swept before the "
+                        "firmware's and iBoot's only nvram-proxy-data record of "
+                        "store size sits in the second - so the append is "
+                        "deferred to the next sweep that reaches this address",
+                        from + base, slack);
+        }
+        return;
+    }
+    if (nvram_pending_tree && nvram_pending_tree != from + base) {
+        warn_report("vmapple: gpa 0x%" PRIx64 ": a tree asked for a store "
+                    "record here and this window is not the one that holds it, "
+                    "so nothing happens; it will be served when its own window "
+                    "comes round", from);
+        return;
+    }
+    if (slack >= nvram_rec_len) {
         if (nvram_grow_tree(ram, len, "chosen", "nvram-proxy-data", from,
                             where)) {
             nvram_armed = false;
             nvram_wrote_once = true;
+            nvram_pending_tree = 0;
         }
     }
 }
@@ -1318,6 +1380,8 @@ void qemu_vmapple_nvram_arm(void)
     nvram_cur.off = 0;
     nvram_reported_slack = nvram_reported_have = nvram_reported_insert = 0;
     nvram_reported_rec = nvram_reported_walk = 0;
+    nvram_explained = 0;
+    nvram_pending_tree = 0;
     warn_report("vmapple: bootx crossed the link to the bridge: the device-tree "
                 "copy the restore uploaded is about to be read, and the NVRAM "
                 "pass is looking for a store to build there now");
@@ -1570,7 +1634,7 @@ int vmapple_nvram_geometry(void)
                 seen++;
                 if (g_str_equal(getenv("MBOOT_NVRAM_V3") ?: "", "insert")) {
                     nvram_explain(ram, to - from, hit - ram, from,
-                                  vmapple_nvram_where_label[i]);
+                                  vmapple_nvram_where_label[i], hit - ram);
                 }
                 /* MBOOT_NVRAM_BANK=0 forces the bank index, whatever it was.
                  * The reason to try it: the tree says nvram-bank-count 2 and
