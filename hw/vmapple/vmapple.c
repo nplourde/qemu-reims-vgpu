@@ -1239,6 +1239,15 @@ void qemu_vmapple_nvram_arm(void)
         return;
     }
     nvram_armed = true;
+    /* Start the sweep over at the kernel's span. The pass is one window per
+     * tick, the kernel's span is the first of the four, and the copy the
+     * restore uploaded sits in its fifteenth window; a sweep already under way
+     * somewhere in the firmware's 80 MiB would put the append two or three
+     * sweeps - minutes at 500 ms of gap - behind the read it is meant to
+     * precede. */
+    nvram_cur.running = false;
+    nvram_cur.span = 0;
+    nvram_cur.off = 0;
     warn_report("vmapple: bootx crossed the link to the bridge: the device-tree "
                 "copy the restore uploaded is about to be read, and the NVRAM "
                 "pass is looking for a store to build there now");
@@ -1455,6 +1464,28 @@ int vmapple_nvram_geometry(void)
             }
             break;
         }
+                /* MBOOT_NVRAM_V3=insert: hand the kernel's copy of the tree
+                 * the store record iBoot's own copy already has, by appending
+                 * it to /chosen. See nvram_rec's comment for why the rename
+                 * this replaces killed the ramdisk's NCM bring-up in runs 128
+                 * to 132, and nvram_grow_tree for the walk that makes the
+                 * append possible. Nothing here is modelled from the read: the
+                 * record's bytes are the firmware's, its length is the
+                 * firmware's, and its adler is the firmware's - the only part
+                 * of iBoot's store header whose meaning is measured rather
+                 * than assumed is the adler32 at +0x10, which run 127 showed
+                 * equals adler32(store[0x14:0x80000]) over the store it sits
+                 * in. Every guess this run does not have to make is a guess
+                 * the next run can be asked about instead. */
+                if (nvram_armed &&
+                    g_str_equal(getenv("MBOOT_NVRAM_V3") ?: "", "insert")) {
+                    if (nvram_grow_tree(ram, to - from, "chosen",
+                                        "nvram-proxy-data", from)) {
+                        nvram_armed = false;
+                        nvram_wrote_once = true;
+                    }
+                }
+
         for (j = 0; j < G_N_ELEMENTS(vmapple_nvram_geom); j++) {
             const char (*name)[sizeof vmapple_nvram_geom[j].name] =
                 &vmapple_nvram_geom[j].name;
@@ -1768,27 +1799,6 @@ int vmapple_nvram_geometry(void)
                  * boot-manifest-hash are read by the restore, osenvironment by
                  * the installer - so the choice is a knob, and a list: the
                  * first name the copy actually has is used. */
-                /* MBOOT_NVRAM_V3=insert: hand the kernel's copy of the tree
-                 * the store record iBoot's own copy already has, by appending
-                 * it to /chosen. See nvram_rec's comment for why the rename
-                 * this replaces killed the ramdisk's NCM bring-up in runs 128
-                 * to 132, and nvram_grow_tree for the walk that makes the
-                 * append possible. Nothing here is modelled from the read: the
-                 * record's bytes are the firmware's, its length is the
-                 * firmware's, and its adler is the firmware's - the only part
-                 * of iBoot's store header whose meaning is measured rather
-                 * than assumed is the adler32 at +0x10, which run 127 showed
-                 * equals adler32(store[0x14:0x80000]) over the store it sits
-                 * in. Every guess this run does not have to make is a guess
-                 * the next run can be asked about instead. */
-                if (nvram_armed &&
-                    g_str_equal(getenv("MBOOT_NVRAM_V3") ?: "", "insert")) {
-                    if (nvram_grow_tree(ram, to - from, "chosen",
-                                        "nvram-proxy-data", from)) {
-                        nvram_armed = false;
-                        nvram_wrote_once = true;
-                    }
-                }
 
                 {
                     const char *give = getenv("MBOOT_NVRAM_V3");
