@@ -874,15 +874,16 @@ int vmapple_ncm_self_configure(bool *live)
  *
  * The restore engine's checkpoints after storage all wait on an IOKit service
  * called IONVRAM, and none ever appears (docs/RESTORE-ATTEMPT.md, run 93:
- * "failed to clear remap nvram variable", result=24). Reading xnu's own handler
- * says why it can refuse to exist at all: the factory looks /chosen up on the
- * ADT plane, first for a whole-store `nvram-raw` property and then for the bank
- * geometry - `nvram-bank-size`, `nvram-bank-count`, `nvram-current-bank` - and
- * returns nothing, so no service is published, if that probe fails. The guest
- * has the geometry in one copy of its tree (gpa 0x77dc8904: 0x80000, 2, 1) and
- * the tree we upload declares 0, 0, 0; which of those the probe sees has never
- * been measured, because grepping guest RAM for a property name finds the name
- * table as well as the tree and cannot tell the copies apart.
+ * "failed to clear remap nvram variable", result=24). Reading what the store
+ * actually looks like says why it can refuse to exist at all: the factory
+ * looks /chosen up on the ADT plane for the bank geometry - `nvram-bank-size`,
+ * `nvram-bank-count`, `nvram-current-bank` - and for the store itself, which
+ * iBoot carries as a `nvram-proxy-data` property holding the whole 512 KiB
+ * image inline in the tree. The copy the restore uploaded to gpa 0x8ec00000
+ * has the geometry, at 0x80000, 2, 1, and no store; the copy iBoot itself
+ * built has both. So the probe in the kernel answers "NVRAM size is 0 bytes",
+ * no service is published, and every run from 109 to 126 timed out in
+ * ramrod_wait_for_nvram.
  *
  * So ask the question in the place the kernel asks it: search the spans that
  * hold a tree copy for the padded property name, the way the NCM rename does,
@@ -961,6 +962,35 @@ static struct {
 static gint64 nvram_last_us;
 static bool nvram_wrote_once;
 static VmappleSpan nvram_boot_span;
+
+/* The beginning of a real NVRAM store, copied out of the copy of the tree
+ * that has one. vmapple_nvram_geometry()'s V3 graft uses it as the model for
+ * the copy that has none: the store header has one field whose meaning is
+ * known (the adler32 at +0x10) and several whose meaning is not, so the
+ * honest thing is to copy the firmware's bytes and change only the checksum
+ * that is understood. Filled by the store-record loop, which reaches the
+ * firmware's span before the kernel's in every sweep. */
+static uint8_t nvram_proxy[0x400];
+static size_t nvram_proxy_len;
+static bool nvram_armed;
+
+/* The moment worth waiting for is not a time, it is a command: the restore's
+ * bootx. Until the guest is told to boot the ramdisk, whatever sits at the
+ * addresses a device-tree copy has been seen at is the tree the firmware built
+ * - not the one the restore uploaded, which is what the kernel will read. Run
+ * 125 proved that: it grafted cl4-entropy at 0x8ec01408 in the first sweep of
+ * the boot, long before the upload, and the copy it edited was the firmware's
+ * own. */
+void qemu_vmapple_nvram_arm(void)
+{
+    if (nvram_armed) {
+        return;
+    }
+    nvram_armed = true;
+    warn_report("vmapple: bootx crossed the link to the bridge: the device-tree "
+                "copy the restore uploaded is about to be read, and the NVRAM "
+                "pass is looking for a store to build there now");
+}
 static bool nvram_boot_only;
 
 /* The device tree XNU was handed, straight out of its boot arguments:
@@ -1247,8 +1277,20 @@ int vmapple_nvram_geometry(void)
                  * printed described the store from +0x18 on and the header -
                  * the magic, the size, the adler - never appeared in the log
                  * even after a write that was known to have landed. */
+
                 uint64_t value = at + 4;
                 int k;
+
+                /* A store model has to be a store: only a property the size
+                 * of one counts, so the 300 byte proxy this function itself
+                 * grafts cannot become the model of a 512 KiB one. */
+                if ((len & INT32_MAX) >= 0x1000 && value < to - from) {
+                    nvram_proxy_len = MIN((size_t) (len & INT32_MAX),
+                                          sizeof nvram_proxy);
+                    nvram_proxy_len = MIN(nvram_proxy_len,
+                                          (size_t) ((to - from) - value));
+                    memcpy(nvram_proxy, ram + value, nvram_proxy_len);
+                }
 
                 for (k = 0; k < 24 && value + k < to - from; k++) {
                     g_snprintf(header + strlen(header),
@@ -1352,92 +1394,6 @@ int vmapple_nvram_geometry(void)
                                     ldl_le_p(store + 0x10));
                     }
                 }
-                /* MBOOT_NVRAM_V3=<property> turns a property the tree already
-                 * carries into the whole-store `nvram-raw` the kernel's NVRAM
-                 * factory asks for, and gives it a V3 header of the length the
-                 * property says it has.
-                 *
-                 * Why this and not a rename of nvram-proxy-data: the tree the
-                 * kernel was handed - read out of its boot arguments in
-                 * vmapple_nvram_boot_tree, and found in RAM at 0x8ec00000 in
-                 * run 115 - carries the NVRAM geometry (nvram-bank-size
-                 * 0x80000, nvram-bank-count 2, nvram-current-bank 1) inside the
-                 * node whose AAPL,phandle is 4, and no store property at all.
-                 * That node is /chosen: boot-nonce, random-seed,
-                 * boot-manifest-hash, secure-boot, firmware-version. So every
-                 * edit made in the other copy, at 0x775e97d8 in run 115 and
-                 * 0x777f97d8 in run 116, landed in a tree nothing reads, which
-                 * is why five runs of store surgery changed nothing.
-                 *
-                 * The kernel's own words for the absence are already predicted
-                 * by the code: w22 is the length of the property it is looking
-                 * for (0x3bf04c), `cbz w22` at 0x3bf050 goes straight to the
-                 * block that logs "NVRAM size is 0 bytes, possibly due to bad
-                 * config with iBoot + xnu mismatch", and no handler means no
-                 * IONVRAM service means ramrod_wait_for_nvram times out.
-                 *
-                 * A new property cannot be inserted without shifting the rest
-                 * of the tree and a 512 KiB value has nowhere to go - the copy
-                 * is padded only to its 16 KiB page. An existing property with
-                 * a value of the right size can be renamed in place and its
-                 * value rewritten, which moves nothing. cl4-entropy (128 zero
-                 * bytes) is the default sacrifice; chosen's osenvironment
-                 * ("upgrade") carries meaning for the installer, and
-                 * firmware-version and boot-manifest-hash carry meaning for the
-                 * restore, so the choice is a knob rather than a judgement.
-                 *
-                 * The header is written from the parser at 0xfffffe00083c2830,
-                 * which for a V3 store requires the length of the property to
-                 * equal the word at +0x04, wants "NVV3" (0x4E565633 read big
-                 * endian) at +0x00 and 1 at +0x0e, then copies +0x08, +0x10 and
-                 * (+0x14 - 0x18) into the handler. Every field is set from the
-                 * length, so the two size checks - the parser's and the one at
-                 * 0x3bf414 that compares the handler's +8 with the property
-                 * length - agree by construction. */
-                {
-                    const char *give = getenv("MBOOT_NVRAM_V3");
-
-                    if (give && *give && strlen(give) < 32) {
-                        uint8_t needle[32];
-                        uint8_t *val;
-                        size_t vlen;
-
-                        memset(needle, 0, sizeof needle);
-                        memcpy(needle, give, strlen(give));
-                        off = 0;
-                        while ((hit = memmem(ram + off, (to - from) - off,
-                                             needle, sizeof needle)) != NULL) {
-                            uint64_t pat = (hit - ram) + sizeof needle;
-                            uint32_t plen = ldl_le_p(ram + pat);
-                            static const char raw32[32] = "nvram-raw";
-
-                            off = pat;
-                            plen &= INT32_MAX;
-                            if (plen < 0x20 || pat + 4 + plen > to - from) {
-                                continue;
-                            }
-                            val = ram + pat + 4;
-                            vlen = plen;
-                            memset(val, 0, vlen);
-                            stl_le_p(val + 0x00, const_le32(0x4E565633));
-                            stl_le_p(val + 0x04, const_le32((uint32_t) plen));
-                            stl_le_p(val + 0x08, const_le32((uint32_t) plen));
-                            stl_le_p(val + 0x0c, const_le32(0x00010000));
-                            stl_le_p(val + 0x14, const_le32((uint32_t) plen));
-                            memset(hit, 0, sizeof needle);
-                            memcpy(hit, raw32, sizeof raw32);
-                            warn_report("vmapple: gpa 0x%" PRIx64 " %s is now "
-                                        "a %zu byte nvram-raw store: V3 header "
-                                        "with the size at +0x04 set to the "
-                                        "property's own length, because the "
-                                        "tree the kernel reads has NVRAM "
-                                        "geometry and no store, and the "
-                                        "factory's first word about that is "
-                                        "\"NVRAM size is 0 bytes\"",
-                                        from + (hit - ram), give, vlen);
-                        }
-                    }
-                }
                 if (g_str_equal(getenv("MBOOT_NVRAM_RAW") ?: "", "1") &&
                     g_str_equal(*name, "nvram-proxy-data")) {
                     static const char raw[] = "nvram-raw";
@@ -1451,9 +1407,20 @@ int vmapple_nvram_geometry(void)
                                 from + (hit - ram), len & INT32_MAX,
                                 from + at + 4);
                 }
+                /* Reported from the record's own offset rather than from
+                 * `hit`, the pointer memmem returned: run 121 printed this
+                 * line 267538 times with a first field of 0xffff805be0200000
+                 * - the host address of the RAM mapping, not a guest address -
+                 * while the third field, computed as from + at + 4 from the
+                 * same `from`, printed a sane 0x7898d7fc. Whatever the reason,
+                 * a report that repeats once per 1.5 ms across a whole attempt
+                 * is the sort of thing that holds the main loop the guest's USB
+                 * model needs, so the count is capped as well as fixed. */
+                static unsigned store_reports;
+                if (store_reports++ < 8) {
                 warn_report("vmapple: gpa 0x%" PRIx64 " (%s): %s is %" PRId32
                             " byte%s at 0x%" PRIx64 ", starting %s - the store "
-                            "itself, not its geometry", from + (hit - ram),
+                            "itself, not its geometry", from + at - sizeof *name,
                             all ? "anywhere in guest memory" :
                             (i == G_N_ELEMENTS(vmapple_ncm_where) - 1 ?
                              "the span the running kernel's copy was seen in" :
@@ -1461,9 +1428,201 @@ int vmapple_nvram_geometry(void)
                             *name, len & INT32_MAX,
                             (len & INT32_MAX) == 1 ? "" : "s",
                             from + at + 4, len & INT32_MAX ? header : "(empty)");
+                }
                 seen++;
             }
         }
+
+                /* MBOOT_NVRAM_V3=<property[,property...]> renames a property
+                 * that the kernel's copy of /chosen already carries into the
+                 * `nvram-proxy-data` the store actually arrives through, and
+                 * fills it with the store header iBoot uses.
+                 *
+                 * Why this and not the nvram-raw rename that every earlier run
+                 * did: the tree was parsed to its own grammar instead of
+                 * inferred from a flat scan - a node is [u32 nprops][u32
+                 * nchildren] followed by that many property records and then
+                 * that many child nodes, which is how run 115's copy at gpa
+                 * 0x8ec00000 parses cleanly to its own end 54664 bytes later -
+                 * and the parse answers two questions a flat scan cannot: which
+                 * node a property belongs to, and what iBoot's own live copy
+                 * holds. It holds, in /chosen: nvram-bank-size 0x80000,
+                 * nvram-bank-count 2, nvram-current-bank 1, and
+                 * `nvram-proxy-data` 524288 bytes - the whole store, inline in
+                 * the tree, beginning with "3VVN", "nvram", 0x00010000,
+                 * adler32(store[0x14:size]), 1, 0, 0, 0x5ffe5b71, "common". It
+                 * has no nvram-raw anywhere in /chosen. Runs 109 to 126 all
+                 * failed ramrod_wait_for_nvram after grafting an nvram-raw in:
+                 * the copy iBoot works with does not have one.
+                 *
+                 * The header is copied from the firmware's own store rather
+                 * than written field by field, because only one field of it is
+                 * understood: the word at +0x10 is adler32 over [0x14, size),
+                 * measured rather than assumed - adler32(store[0x14:0x80000])
+                 * is exactly the 0x084e0e03 sitting there. The word at +0x20,
+                 * 0x5ffe5b71, is not crc32 of that same range and its meaning
+                 * is unknown, so it is carried along as the firmware wrote it
+                 * and only the adler is recomputed for the shorter store.
+                 *
+                 * The geometry is rewritten to match: bank-size := the
+                 * property's length, bank-count := 1, current-bank := 0. Two
+                 * reasons. iBoot's copy keeps the property length equal to
+                 * bank-size, so keeping them equal keeps the two copies the
+                 * same shape. And a handler that believes the geometry indexes
+                 * a 512 KiB store: iBoot's store carries a live variable
+                 * record at +0x60000 ("system", "auto-boot=false"), so offsets
+                 * that large are real and reachable, and a write at one of
+                 * them from a proxy 300 bytes long would scribble over the
+                 * rest of the tree. MBOOT_NVRAM_V3_GEOM=keep leaves the
+                 * geometry alone, to test the other reading.
+                 *
+                 * The default sacrifice is bootp-response: 300 bytes,
+                 * chosen's largest property in the kernel's copy, and the
+                 * leftover of a DHCP exchange from another life. A new
+                 * property cannot be inserted without shifting the rest of the
+                 * tree and 512 KiB has nowhere to go, so the value has to be an
+                 * existing one that nothing on this path reads. The other big
+                 * ones are in the tree for a reason - firmware-version and
+                 * boot-manifest-hash are read by the restore, osenvironment by
+                 * the installer - so the choice is a knob, and a list: the
+                 * first name the copy actually has is used. */
+                {
+                    const char *give = getenv("MBOOT_NVRAM_V3");
+
+                    if (nvram_armed && give && *give) {
+                        static const char geom32[32] = "nvram-bank-size";
+                        static const char store32[32] = "nvram-proxy-data";
+                        /* The header of iBoot's own store, measured at gpa
+                         * 0x775e97fc in run 115, for the case where this boot
+                         * has not walked past a real store yet. */
+                        static const uint8_t measured[] = {
+                            0x33, 0x56, 0x56, 0x4e, 0x6e, 0x76, 0x72, 0x61,
+                            0x6d, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00,
+                            0x03, 0x0e, 0x4e, 0x08, 0x01, 0x00, 0x00, 0x00,
+                            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                            0x71, 0x5b, 0xfe, 0x5f, 0x63, 0x6f, 0x6d, 0x6d,
+                            0x6f, 0x6e,
+                        };
+                        const uint8_t *src = measured;
+                        size_t src_len = sizeof measured;
+                        gchar **want = g_strsplit(give, ",", -1);
+                        gchar **it;
+
+                        if (nvram_proxy_len) {
+                            src = nvram_proxy;
+                            src_len = nvram_proxy_len;
+                        }
+                        /* Only in a copy that has the geometry and no store.
+                         * That is the discriminator between the two trees a
+                         * booted guest carries: iBoot's live copy carries
+                         * nvram-proxy-data (the store, because iBoot owns
+                         * NVRAM) and the copy the restore uploads - the one
+                         * the kernel is handed - carries the three geometry
+                         * properties and no store at all. Runs 115, 116, 119
+                         * and 121 each edited iBoot's copy, which already had
+                         * a store, and in the three that got as far as bootx
+                         * the ramdisk never came back onto the bus. */
+                        if (!memmem(ram, to - from, geom32, sizeof geom32) ||
+                            memmem(ram, to - from, store32, sizeof store32)) {
+                            g_strfreev(want);
+                            want = NULL;
+                        }
+                        for (it = want; it && *it; it++) {
+                            uint8_t needle[32] = { 0 };
+                            uint8_t *ght;
+                            uint8_t *val;
+                            uint32_t plen;
+                            uint64_t at;
+                            /* ght rather than hit, and at rather than off:
+                             * this block sits inside the store-record loop,
+                             * whose cursor lives in those two names. Run 121
+                             * printed its store report 267538 times because a
+                             * nested search clobbered the cursor and re-found
+                             * the same record forever. */
+                            if (strlen(*it) >= sizeof needle) {
+                                continue;
+                            }
+                            memcpy(needle, *it, strlen(*it));
+                            ght = memmem(ram, to - from, needle,
+                                         sizeof needle);
+                            if (!ght) {
+                                continue;
+                            }
+                            at = (ght - ram) + sizeof needle;
+                            plen = ldl_le_p(ram + at) & INT32_MAX;
+                            val = ram + at + 4;
+                            /* 0x40 is the floor because the header runs to
+                             * +0x2c and adler32 is taken from +0x14: below
+                             * that there is nothing valid to write. */
+                            if (plen < 0x40 || at + 4 + plen > to - from) {
+                                continue;
+                            }
+                            /* The rename is a write to the 32 byte name field
+                             * and nothing else moves: same length, same
+                             * position in the node's property list, and the
+                             * node's own [nprops] count still describes what
+                             * follows it. */
+                            memset(ght, 0, sizeof needle);
+                            memcpy(ght, store32, sizeof store32);
+                            memset(val, 0, plen);
+                            memcpy(val, src, MIN(plen, src_len));
+                            stl_le_p(val + 0x10,
+                                     const_le32(vmapple_adler32(val + 0x14,
+                                                                plen - 0x14)));
+                            if (!g_str_equal(getenv("MBOOT_NVRAM_V3_GEOM") ?:
+                                             "", "keep")) {
+                                static const char *geomname[3] = {
+                                    "nvram-bank-size",
+                                    "nvram-bank-count",
+                                    "nvram-current-bank",
+                                };
+                                uint32_t geomwant[3] = { plen, 1, 0 };
+                                int k;
+
+                                for (k = 0; k < 3; k++) {
+                                    uint8_t pad[32] = { 0 };
+                                    uint8_t *rec;
+
+                                    memcpy(pad, geomname[k],
+                                           strlen(geomname[k]));
+                                    rec = memmem(ram, to - from, pad,
+                                                 sizeof pad);
+                                    if (!rec) {
+                                        continue;
+                                    }
+                                    rec = ram + (rec - ram) + sizeof pad;
+                                    if ((ldl_le_p(rec) & INT32_MAX) == 4) {
+                                        stl_le_p(rec + 4,
+                                                 const_le32(geomwant[k]));
+                                    }
+                                }
+                            }
+                            nvram_wrote_once = true;
+                            warn_report("vmapple: gpa 0x%" PRIx64 " %s is now "
+                                        "a %" PRIu32 " byte nvram-proxy-data "
+                                        "store, modelled byte for byte on the "
+                                        "firmware's own (header %s, adler "
+                                        "0x%08x recomputed over the %u bytes "
+                                        "that follow +0x14, geometry %s): the "
+                                        "copy the kernel was handed has NVRAM "
+                                        "geometry and no store, and the copy "
+                                        "iBoot works with has exactly this and "
+                                        "no nvram-raw",
+                                        from + (ght - ram), *it, plen,
+                                        nvram_proxy_len ? "stashed from the "
+                                                        "firmware's store" :
+                                                        "measured in run 115",
+                                        ldl_le_p(val + 0x10), plen - 0x14,
+                                        g_str_equal(getenv(
+                                            "MBOOT_NVRAM_V3_GEOM") ?: "",
+                                            "keep") ? "left alone" :
+                                            "set to match the store");
+                            break;
+                        }
+                        g_strfreev(want);
+                    }
+                }
+
 
         /* One window per call, then the cursor remembers where it got to. This
          * is the whole point of the change: the sweep must not own a poll tick,

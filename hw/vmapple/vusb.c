@@ -382,6 +382,13 @@ static void vusb_ncm_scan_fire(void *opaque)
 static void vusb_link_frame(VMAppleVUSBState *d, uint8_t kind, uint8_t subtype,
                             uint16_t ep, const uint8_t *payload, uint32_t len)
 {
+    if (kind == VUSB_FRAME_REQ && subtype == VMAPPLE_VUSB_REQ_DATA &&
+        len >= 8 && len <= 8 + 0xff + 1 &&
+        (!memcmp(payload, "bootx", 5) ||
+         (len > 8 + 5 && !memcmp(payload + 8, "bootx", 5)))) {
+        qemu_vmapple_nvram_arm();
+    }
+
     if (kind == VUSB_FRAME_HOST) {
         /* A word from the host side, not a USB message: the bridge has just
          * finished sending the restore ramdisk, so the guest is about to boot

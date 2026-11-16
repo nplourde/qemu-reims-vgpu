@@ -33,4 +33,10 @@ int vmapple_ncm_self_configure(bool *live);
  * replaces a zero value with the geometry the store needs. See vmapple.c. */
 int vmapple_nvram_geometry(void);
 
+/* Called by the paravirtualised USB device the moment a bootx command crosses
+ * the link to the bridge: the last instant at which the device-tree copy the
+ * restore uploaded has not been read, and the first at which it exists at all.
+ * See hw/vmapple/vmapple.c's NVRAM pass. */
+void qemu_vmapple_nvram_arm(void);
+
 #endif /* HW_VMAPPLE_VMAPPLE_H */
