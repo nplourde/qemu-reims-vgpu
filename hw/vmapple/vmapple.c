@@ -989,6 +989,14 @@ static VmappleSpan nvram_boot_span;
 static uint8_t nvram_proxy[0x400];
 static size_t nvram_proxy_len;
 static bool nvram_armed;
+/* How many times each of the append's outcomes has been printed. They live at
+ * file scope rather than in the function so that qemu_vmapple_nvram_arm can
+ * zero them: run 139 spent its two "no store record yet" reports on the first
+ * sweeps of the boot, when of course nothing has been found yet, and had
+ * nothing left to say about the window that mattered after the bootx command
+ * armed the pass. */
+static size_t nvram_reported_slack, nvram_reported_have, nvram_reported_insert;
+static size_t nvram_reported_rec, nvram_reported_walk;
 
 /* The whole record, not just its beginning: the 32-byte name field, the length
  * word and the value, exactly as iBoot's own tree lays them out. MBOOT_NVRAM_V3
@@ -1193,12 +1201,11 @@ static bool nvram_grow_tree(uint8_t *ram, size_t len, const char *node,
      * whatever happened to the copy at 0x8ec00000 in every sweep after. A
      * report that can only be made once per run describes the first tree that
      * happened to be there, not the one the kernel reads. */
-    static size_t reported_slack, reported_have, reported_insert;
 
-    static size_t reported_rec, reported_walk;
+
 
     if (!nvram_rec_len) {
-        if (reported_rec++ < 2) {
+        if (nvram_reported_rec++ < 4) {
             warn_report("vmapple: gpa 0x%" PRIx64 ": asked to append a store "
                         "record to a tree, but no store record has been found "
                         "in any window yet this boot", from);
@@ -1206,7 +1213,7 @@ static bool nvram_grow_tree(uint8_t *ram, size_t len, const char *node,
         return false;
     }
     if (!nvram_find_tree(ram, len, node, record, &t, &why, &tried, &ok)) {
-        if (reported_walk++ < 3) {
+        if (nvram_reported_walk++ < 3) {
             warn_report("vmapple: gpa 0x%" PRIx64 " (%s): %zu of this window's "
                         "%zu pages start on what could be a node header, %zu of "
                         "those were walked, and none is a device tree with a "
@@ -1221,7 +1228,7 @@ static bool nvram_grow_tree(uint8_t *ram, size_t len, const char *node,
         return false;
     }
     if (t.node_has_want) {
-        if (reported_have++ < 2) {
+        if (nvram_reported_have++ < 2) {
             warn_report("vmapple: gpa 0x%" PRIx64 "/%s already has %s: %zu "
                         "bytes, so there is nothing to insert",
                         from + t.base, node, record, nvram_rec_len);
@@ -1233,7 +1240,7 @@ static bool nvram_grow_tree(uint8_t *ram, size_t len, const char *node,
         slack++;
     }
     if (slack < nvram_rec_len) {
-        if (reported_slack++ < 2) {
+        if (nvram_reported_slack++ < 2) {
             warn_report("vmapple: gpa 0x%" PRIx64 ": the tree is %zu bytes and "
                         "%zu of slack follow it, which is less than the %zu "
                         "byte record this boot has to insert",
@@ -1241,7 +1248,7 @@ static bool nvram_grow_tree(uint8_t *ram, size_t len, const char *node,
         }
         return false;
     }
-    if (reported_insert++ >= 2) {
+    if (nvram_reported_insert++ >= 2) {
         return true;
     }
     memmove(ram + t.node_props_end + nvram_rec_len, ram + t.node_props_end,
@@ -1281,6 +1288,8 @@ void qemu_vmapple_nvram_arm(void)
     nvram_cur.running = false;
     nvram_cur.span = 0;
     nvram_cur.off = 0;
+    nvram_reported_slack = nvram_reported_have = nvram_reported_insert = 0;
+    nvram_reported_rec = nvram_reported_walk = 0;
     warn_report("vmapple: bootx crossed the link to the bridge: the device-tree "
                 "copy the restore uploaded is about to be read, and the NVRAM "
                 "pass is looking for a store to build there now");
