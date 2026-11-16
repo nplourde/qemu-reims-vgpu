@@ -992,19 +992,34 @@ int vmapple_nvram_geometry(void)
     };
     const uint64_t WINDOW = 2u << 20;
 
-    if (!cur.running && sweeps >= 3) {
-        return 0;
-    }
+    /* The first sweep runs at one window per tick. Afterwards the cursor keeps
+     * wrapping forever, but slowly - one window every 40 ticks - because the
+     * copy the *kernel* reads is not built until well after the point where the
+     * first sweep has already finished, and a fixed number of sweeps means the
+     * tree that actually gets read is the one that never gets looked at. At one
+     * window per 40 ticks the cost is under five percent of the loop and a copy
+     * that appears at any point is patched within a quarter of a minute. */
+    static unsigned ticks;
+
+    ticks++;
     if (!cur.running) {
+        if (sweeps && ticks % 40) {
+            return 0;
+        }
         sweeps++;
         cur.running = true;
         cur.span = 0;
         cur.off = 0;
-        warn_report("vmapple: NVRAM sweep %d: searching %s in %u MiB windows, "
-                    "one per poll tick, because holding the main loop any "
-                    "longer is enough to lose the ramdisk's USB bring-up",
-                    sweeps, all ? "all of guest RAM" : "the two spans where a "
-                    "device-tree copy has been seen", (unsigned)(WINDOW >> 20));
+        if (sweeps == 1 || sweeps % 40 == 0) {
+            warn_report("vmapple: NVRAM sweep %d: searching %s in %u MiB "
+                        "windows, one per poll tick to start with and then one "
+                        "per 40 ticks forever after, because holding the main "
+                        "loop any longer is enough to lose the ramdisk's USB "
+                        "bring-up", sweeps,
+                        all ? "all of guest RAM" : "the two spans where a "
+                        "device-tree copy has been seen",
+                        (unsigned)(WINDOW >> 20));
+        }
     }
 
     for (i = cur.span; i < nspans; i++) {
@@ -1018,8 +1033,13 @@ int vmapple_nvram_geometry(void)
         uint64_t off;
 
         if (!ram) {
-            cur.off = 0;
-            continue;
+            if (to >= span_end[i]) {
+                cur.span = i + 1;
+                cur.off = 0;
+            } else {
+                cur.off += WINDOW;
+            }
+            break;
         }
         for (j = 0; j < G_N_ELEMENTS(vmapple_nvram_geom); j++) {
             const char (*name)[sizeof vmapple_nvram_geom[j].name] =
@@ -1170,7 +1190,21 @@ int vmapple_nvram_geometry(void)
                 seen++;
             }
         }
+
+        /* One window per call, then the cursor remembers where it got to. This
+         * is the whole point of the change: the sweep must not own a poll tick,
+         * because the poll tick is where the emulated USB device model gets to
+         * run and the ramdisk is enumerating at exactly this moment. */
+        if (to >= span_end[i]) {
+            cur.span = i + 1;
+            cur.off = 0;
+        } else {
+            cur.off += WINDOW;
+        }
+        break;
     }
+
+    cur.running = cur.span < nspans;
 
     /* What the pass costs the guest. The scan is a memmem over the spans, run
      * with the main loop held - and the main loop is where the emulated USB
@@ -1180,18 +1214,12 @@ int vmapple_nvram_geometry(void)
      * which has it, have not had the guest come back onto the bus at all. That
      * is not proof, so the cost is measured rather than guessed, and
      * MBOOT_NVRAM_SKIP=1 makes the pass a no-op for a control run. */
-    warn_report("vmapple: the NVRAM pass looked at %u record%s and held the "
-                "main loop for %" PRId64 " ms", seen, seen == 1 ? "" : "s",
-                (g_get_monotonic_time() - t0) / 1000);
-    cur.off += WINDOW;
-    if (cur.off >= span_end[i]) {
-        cur.span = i + 1;
-        cur.off = 0;
+    if (seen || !cur.running) {
+        warn_report("vmapple: the NVRAM pass looked at %u record%s in this "
+                    "window and held the main loop for %" PRId64 " ms", seen,
+                    seen == 1 ? "" : "s",
+                    (g_get_monotonic_time() - t0) / 1000);
     }
-    if (cur.span >= nspans) {
-        cur.running = false;
-    }
-
     if (!seen && !cur.running) {
         warn_report("vmapple: no padded NVRAM property record in the spans a "
                     "device-tree copy has been seen in: a kernel reading these "
