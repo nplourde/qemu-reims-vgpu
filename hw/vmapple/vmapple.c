@@ -1014,6 +1014,11 @@ static uint64_t nvram_pending_tree;
  * been spent during the pre-bootx sweeps over the firmware's own tree - on the
  * very trees whose copies the upload later replaced. */
 static int nvram_explained;
+/* How many times the in-window append has been reported. */
+static int nvram_reported_grow;
+/* The window explain last reported on, so each window gets one report per
+ * sweep rather than one report per phase. */
+static uint64_t nvram_explained_window;
 
 /* The whole record, not just its beginning: the 32-byte name field, the length
  * word and the value, exactly as iBoot's own tree lays them out. MBOOT_NVRAM_V3
@@ -1059,7 +1064,8 @@ struct nvram_tree {
     uint32_t node_props;
     bool node;
     bool node_has_want;       /* the wanted record is a property somewhere */
-};
+    size_t want_at;           /* offset of that property's name field, or -1 */
+    uint32_t want_len;        /* and the length word it carries */};
 
 static bool nvram_walk_node(const uint8_t *ram, size_t max, size_t *o,
                             const char *want_name, const char *want_record,
@@ -1074,8 +1080,15 @@ static bool nvram_walk_node(const uint8_t *ram, size_t max, size_t *o,
     if (hdr + 8 > max || nprops > 0x400 || nchildren > 0x400) {
         t->fail = hdr;
         t->fail_raw = ldl_le_p(ram + hdr);
-        snprintf(t->fail_name, sizeof t->fail_name, "%s",
-                 (const char *)ram + hdr);
+        {
+            int k;
+
+            for (k = 0; k < 32; k++) {
+                t->fail_name[k] = isprint(ram[hdr + k]) ?
+                                  (char)ram[hdr + k] : '.';
+            }
+            t->fail_name[32] = '\0';
+        }
         return false;
     }
     *o += 8;
@@ -1090,8 +1103,15 @@ static bool nvram_walk_node(const uint8_t *ram, size_t max, size_t *o,
         if (len > max || *o + 36 + (size_t)len > max) {
             t->fail = *o;
             t->fail_raw = ldl_le_p(ram + *o + 32);
-            memcpy(t->fail_name, ram + *o, 32);
-            t->fail_name[32] = '\0';
+            {
+                int k;
+
+                for (k = 0; k < 32; k++) {
+                    t->fail_name[k] = isprint(ram[*o + k]) ?
+                                      (char)ram[*o + k] : '.';
+                }
+                t->fail_name[32] = '\0';
+            }
             return false;
         }
         if (!myname && !memcmp(ram + *o, "name", 5)) {
@@ -1100,6 +1120,10 @@ static bool nvram_walk_node(const uint8_t *ram, size_t max, size_t *o,
         if (want_record &&
             !memcmp(ram + *o, want_record, strlen(want_record))) {
             t->node_has_want = true;
+            if (t->want_at == (size_t)-1) {
+                t->want_at = *o;
+                t->want_len = len;
+            }
         }
         *o += 36 + ((len + 3) & ~3U);
     }
@@ -1131,7 +1155,7 @@ static bool nvram_find_tree(const uint8_t *ram, size_t len, const char *node,
     size_t a;
 
     for (a = 0; a + 8 <= len; a += 0x1000) {
-        struct nvram_tree probe = { .base = a };
+        struct nvram_tree probe = { .base = a, .want_at = (size_t)-1 };
         size_t o = a;
 
         if (ldl_le_p(ram + a) > 0x400 || ldl_le_p(ram + a + 4) > 0x400) {
@@ -1159,8 +1183,184 @@ static bool nvram_find_tree(const uint8_t *ram, size_t len, const char *node,
     return false;
 }
 
+/* The bytes at a guest physical address inside the machine's RAM. Run 164
+ * caught this helper adding the physical-to-RAM-block offset twice:
+ * vmapple_ram() is given a physical address and returns a pointer to it, so
+ * adding pa - 0x70000000 again handed out a pointer half a gigabyte the wrong
+ * side of the address named. Every run from 147 to 164 therefore read and wrote
+ * that other place while reporting the address in the question - which is the
+ * whole reason "the copy the restore uploaded reads as zeros by the time the
+ * store model exists" looked true, why a 54664 byte write could be read back
+ * correct at one host address and still leave the reported gpa zero, and why
+ * run 148 died of SIGSEGV the first time the deferred path was reached: near
+ * the top of RAM the doubled offset walked off the end of the block. */
+static uint8_t *nvram_ram_of(uint64_t pa, size_t *len)
+{
+    VMAppleMachineState *vms = VMAPPLE_MACHINE(qdev_get_machine());
+    MachineState *ms = MACHINE(vms);
+    uint8_t *all = vmapple_ram(vms, pa, 4);
+    uint64_t base = vms->memmap[VMAPPLE_MEM].base;
+
+    if (!all) {
+        return NULL;
+    }
+    *len = ms->ram_size - (pa - base);
+    return all;
+}
+
+/* The 32 bytes at a host address, for the log. */
+static const char *nvram_hex32_host(const uint8_t *p)
+{
+    static char hex[3 * 32 + 2] = { 0 };
+    int k;
+
+    for (k = 0; k < 32; k++) {
+        sprintf(hex + k * 3, "%02x ", p[k]);
+    }
+    return hex;
+}
+
+/* The 32 bytes at a guest physical address, for the log. */
+static const char *nvram_hex32(uint64_t pa)
+{
+    static char hex[3 * 32 + 2] = { 0 };
+    size_t len = 0;
+    const uint8_t *p = nvram_ram_of(pa, &len);
+    int k;
+
+    if (!p) {
+        return "(not in RAM)";
+    }
+    for (k = 0; k < 32; k++) {
+        sprintf(hex + k * 3, "%02x ", p[k]);
+    }
+    return hex;
+}
+
+/* How much zero follows this tree inside the window handed in. */
+static size_t nvram_slack_of(const uint8_t *ram, size_t len,
+                             const struct nvram_tree *t)
+{
+    size_t slack = 0;
+
+    while (t->base + t->size + slack < len &&
+           !ram[t->base + t->size + slack]) {
+        slack++;
+    }
+    return slack;
+}
+
+static void nvram_hunt_copies(const char *why);
+
+/* Everything the insert does once the tree is known: where /chosen ends, where
+ * the wanted record already sits if it does, and how much zero follows the tree.
+ * This is split out of nvram_grow_tree because the caller that found the tree
+ * already holds a walk of it, and asking for a second walk is how the two
+ * disagree: nvram_find_tree scans the window from its first page, and in the
+ * kernel's window the tree does not start until a megabyte in, so the first
+ * page whose two words look like counts can win. Runs 161 to 165 called the
+ * append on gpa 0x8ec00000 with 993912 bytes of slack in front of it and heard
+ * nothing back, because the second walk landed somewhere else and every reason
+ * it gave had already spent its report quota. */
+static bool nvram_grow_here(uint8_t *ram, size_t len, const char *node,
+                           const char *record, uint64_t from,
+                           const char *where, struct nvram_tree *t,
+                           size_t slack)
+{
+    /* Where the wanted record sits, and how long its value is. */
+    bool in_node = t->want_at != (size_t)-1 && t->node &&
+                   t->want_at > t->node_hdr && t->want_at < t->node_props_end;
+
+    if (t->node_has_want) {
+        if (in_node && t->want_len == 0) {
+            /* A record that is there but empty is a request, not an answer: the
+             * tree the restore uploads carries nvram-proxy-data with a
+             * zero-length value, because that field is filled in by SEP, which
+             * this machine does not model. It cannot be grown where it lies -
+             * the property after it is there at once - so it moves to the end of
+             * /chosen's property list, where the slack is, and takes the model's
+             * bytes with it. One memmove does both halves: everything after the
+             * empty record shifts right by (rec - 36), closing the 36-byte hole
+             * and opening the room for the filled record at the same time, and
+             * the property count does not change. */
+            size_t remove_len = 36 + ((t->want_len + 3) & ~3U);
+            size_t shift = nvram_rec_len - remove_len;
+            size_t tail = t->want_at + remove_len;
+
+            if (slack < shift) {
+                if (nvram_reported_slack++ < 6) {
+                    warn_report("vmapple: gpa 0x%" PRIx64 "/%s has %s with a %u "
+                                "byte value, and %zu of the tree's %zu bytes "
+                                "are followed by slack, which is less than the "
+                                "%zu needed to move it",
+                                from + t->base, node, record, t->want_len,
+                                t->size, slack, shift);
+                }
+                return false;
+            }
+            if (nvram_reported_insert++ >= 2) {
+                return true;
+            }
+            memmove(ram + tail + shift, ram + tail, t->base + t->size - tail);
+            memcpy(ram + t->want_at, nvram_rec, nvram_rec_len);
+            warn_report("vmapple: gpa 0x%" PRIx64 ": /%s asked for %s and got a "
+                        "%u byte value, so the empty record at gpa 0x%" PRIx64
+                        " is replaced by the %zu byte record iBoot's own /%s "
+                        "carries: the %zu bytes of tree after it shift by %zu, "
+                        "the tree is %zu bytes now, and /%s still holds %u "
+                        "properties",
+                        from + t->base, node, record, t->want_len,
+                        from + t->want_at, nvram_rec_len, node,
+                        t->base + t->size - tail, shift, t->size + shift,
+                        node, t->node_props);
+            return true;
+        }
+        /* A record whose value is already the store's whole 524288 bytes is a
+         * real store, not a hole to fill: iBoot's own copy and the model buffer
+         * both look like that, and moving either would duplicate a store inside
+         * a tree that is serving it. */
+        if (nvram_reported_have++ < 6) {
+            warn_report("vmapple: gpa 0x%" PRIx64 "/%s already has %s%s: the "
+                        "value there is %u bytes and the model carries %zu, so "
+                        "there is nothing to insert",
+                        from + t->base, node, record, in_node ? "" : " elsewhere",
+                        t->want_len, nvram_rec_len);
+        }
+        return false;
+    }
+    if (slack < nvram_rec_len) {
+        if (nvram_reported_slack++ < 6) {
+            warn_report("vmapple: gpa 0x%" PRIx64 ": the tree is %zu bytes and "
+                        "%zu of slack follow it, which is less than the %zu "
+                        "byte record this boot has to insert",
+                        from + t->base, t->size, slack, nvram_rec_len);
+        }
+        return false;
+    }
+    if (nvram_reported_insert++ >= 2) {
+        return true;
+    }
+    memmove(ram + t->node_props_end + nvram_rec_len, ram + t->node_props_end,
+            t->size - (t->node_props_end - t->base));
+    memcpy(ram + t->node_props_end, nvram_rec, nvram_rec_len);
+    stl_le_p(ram + t->node_hdr, t->node_props + 1);
+    warn_report("vmapple: gpa 0x%" PRIx64 ": inserted the %zu byte %s record "
+                "that iBoot's own /%s carries into /%s of the tree at that "
+                "address - %u properties are %u now, the tree is %zu bytes in "
+                "a buffer with %zu bytes of slack, and nothing that was "
+                "already there was overwritten (%s)",
+                from + t->base, nvram_rec_len, record, node, node,
+                t->node_props, t->node_props + 1, t->size + nvram_rec_len,
+                slack, where);
+    nvram_hunt_copies("immediately after the insert");
+    return true;
+}
+
 /* Append the modelled record to /chosen of a tree in this window, if the tree
- * has no such property yet and the slack after the tree can hold it. */
+ * has no such property yet and the slack after the tree can hold it. The walk
+ * starts at the window's first page, so it can land on a tree other than the
+ * one the caller was looking at; the callers that know their own tree hand that
+ * walk to nvram_grow_here instead. */
 static bool nvram_grow_tree(uint8_t *ram, size_t len, const char *node,
                             const char *record, uint64_t from,
                             const char *where)
@@ -1169,14 +1369,6 @@ static bool nvram_grow_tree(uint8_t *ram, size_t len, const char *node,
     struct nvram_tree why = { 0 };
     size_t tried = 0, ok = 0;
     size_t slack = 0;
-    /* One flag per branch, and neither one-shot for the whole process: run
-     * 133 printed the slack refusal for iBoot's own copy, which is the first
-     * tree the append reaches in a sweep, and that single flag then swallowed
-     * whatever happened to the copy at 0x8ec00000 in every sweep after. A
-     * report that can only be made once per run describes the first tree that
-     * happened to be there, not the one the kernel reads. */
-
-
 
     if (nvram_rec_len < 0x1000) {
         if (nvram_reported_rec++ < 4) {
@@ -1187,7 +1379,7 @@ static bool nvram_grow_tree(uint8_t *ram, size_t len, const char *node,
         return false;
     }
     if (!nvram_find_tree(ram, len, node, record, &t, &why, &tried, &ok)) {
-        if (nvram_reported_walk++ < 3) {
+        if (nvram_reported_walk++ < 8) {
             warn_report("vmapple: gpa 0x%" PRIx64 " (%s): %zu of this window's "
                         "%zu pages start on what could be a node header, %zu of "
                         "those were walked, and none is a device tree with a "
@@ -1201,42 +1393,57 @@ static bool nvram_grow_tree(uint8_t *ram, size_t len, const char *node,
         }
         return false;
     }
-    if (t.node_has_want) {
-        if (nvram_reported_have++ < 2) {
-            warn_report("vmapple: gpa 0x%" PRIx64 "/%s already has %s: %zu "
-                        "bytes, so there is nothing to insert",
-                        from + t.base, node, record, nvram_rec_len);
-        }
+    slack = nvram_slack_of(ram, len, &t);
+    return nvram_grow_here(ram, len, node, record, from, where, &t, slack);
+}
+
+/* Grow the tree that begins at this guest physical address. This is the
+ * deferred path: the model and the tree are found in different spans, and with
+ * one window per poll tick they are normally found in different sweeps too, so
+ * the wish remembers an address and this function goes back to it. Getting an
+ * address into a pointer was exactly what nvram_ram_of got wrong until run 164:
+ * it added the physical-to-RAM-block offset twice - vmapple_ram() already
+ * returns a pointer to the address asked for - so every read and write handed
+ * out by it landed `pa - 0x70000000` bytes past the address named. Runs 147 to
+ * 164 then measured a fiction: "the copy at gpa 0x8eb00000 reads as zeros by
+ * the time the store model exists", "we wrote 54664 bytes to it and read them
+ * back correct while the same address still read zeros" - and the tree said to
+ * have been taken back had never been taken back, because the pass was standing
+ * half a gigabyte away from it. Run 148's SIGSEGV was that same offset writing
+ * past the end of the RAM block, which is why the crash appeared whenever the
+ * deferred path was reached at all. */
+static bool nvram_grow_at(uint64_t gpa, const char *where)
+{
+    size_t len = 0;
+    uint8_t *ram;
+    /* A device tree starts on a page boundary; the address remembered names the
+     * page a record inside it was found on, which is at or before that start. */
+    uint64_t from = gpa & ~(uint64_t)(0x1000 - 1);
+
+    if (!(ram = nvram_ram_of(from, &len))) {
+        warn_report("vmapple: the deferred append at gpa 0x%" PRIx64 " is not "
+                    "in RAM at all, so it can neither walk nor write it", gpa);
         return false;
     }
-    while (t.base + t.size + slack < len &&
-           !ram[t.base + t.size + slack]) {
-        slack++;
+    if (len > 8 * 1024 * 1024) {
+        /* Nothing worth growing is longer than that, and the slack search and
+         * the memmove of the tree's own tail are bounded by what is handed in:
+         * four times the biggest tree seen so far is plenty of headroom. */
+        len = 8 * 1024 * 1024;
     }
-    if (slack < nvram_rec_len) {
-        if (nvram_reported_slack++ < 2) {
-            warn_report("vmapple: gpa 0x%" PRIx64 ": the tree is %zu bytes and "
-                        "%zu of slack follow it, which is less than the %zu "
-                        "byte record this boot has to insert",
-                        from + t.base, t.size, slack, nvram_rec_len);
-        }
-        return false;
-    }
-    if (nvram_reported_insert++ >= 2) {
-        return true;
-    }
-    memmove(ram + t.node_props_end + nvram_rec_len, ram + t.node_props_end,
-            t.size - (t.node_props_end - t.base));
-    memcpy(ram + t.node_props_end, nvram_rec, nvram_rec_len);
-    stl_le_p(ram + t.node_hdr, t.node_props + 1);
-    warn_report("vmapple: gpa 0x%" PRIx64 ": inserted the %zu byte %s record "
-                "that iBoot's own /%s carries into /%s of the tree at that "
-                "address - %u properties are %u now, the tree is %zu bytes in "
-                "a buffer with %zu bytes of slack, and nothing that was "
-                "already there was overwritten",
-                from + t.base, nvram_rec_len, record, node, node,
-                t.node_props, t.node_props + 1, t.size + nvram_rec_len, slack);
-    return true;
+    warn_report("vmapple: the deferred append walks gpa 0x%" PRIx64 ": its "
+                "first 32 bytes are \"%s\" (a node header starts on a property "
+                "count), %zu bytes of RAM follow it, the host pointer the walk "
+                "writes through is %p, and the same 32 bytes through that "
+                "pointer read \"%s\"; nvram_ram_of used to add the "
+                "physical-to-block offset twice, which put that pointer %s bytes "
+                "away and is the whole reason runs 147 to 164 saw a tree that "
+                "had been \"taken back\"",
+                from, nvram_hex32(from), len, (void *)ram,
+                nvram_hex32_host(ram),
+                from >= VMAPPLE_MACHINE(qdev_get_machine())->memmap[VMAPPLE_MEM].base ?
+                "half a gigabyte the wrong side of the address named" : "");
+    return nvram_grow_tree(ram, len, "chosen", "nvram-proxy-data", from, where);
 }
 
 /* Say what happens when the tree that holds a found record is walked from the
@@ -1254,14 +1461,38 @@ static bool nvram_grow_tree(uint8_t *ram, size_t len, const char *node,
 static void nvram_explain(uint8_t *ram, size_t len, size_t rec, uint64_t from,
                           const char *where, size_t hit)
 {
-    struct nvram_tree t = { 0 };
+    const char *debug_wish = getenv("MBOOT_NVRAM_WISH");
+    struct nvram_tree t = { .want_at = (size_t)-1 };
     size_t base = rec & ~(size_t)(0x1000 - 1);
     size_t o = base;
     size_t slack = 0;
 
-    if (nvram_explained++ >= 12 || base + 8 > len) {
+    /* One report per window per sweep, which is what the cursor telling us it
+     * has come back round to this same window means. A per-phase budget of a
+     * dozen reports is spent before the phase is half over - run 162 printed no
+     * report at all about the copy at gpa 0x8eb00000 because the twelve had gone
+     * on the firmware's trees - and the pass needs to see this tree on every
+     * sweep, because it is looking for the moment the bytes stop being there. */
+    if (nvram_explained_window == from || base + 8 > len) {
         return;
     }
+    nvram_explained_window = from;
+    nvram_explained++;
+    if (getenv("MBOOT_NVRAM_WISH")) {
+        char hex[3 * 32 + 2] = { 0 };
+        int k;
+
+        for (k = 0; k < 32; k++) {
+            sprintf(hex + k * 3, "%02x ", ram[base + k]);
+        }
+        warn_report("vmapple: explain reads the page under its record, gpa 0x%"
+                    PRIx64 ", as \"%s\" (first word 0x%08x); the window it is "
+                    "in starts at gpa 0x%" PRIx64 " and the record at gpa 0x%"
+                    PRIx64 " reads 0x%08x 0x%08x",
+                    from + base, hex, ldl_le_p(ram + base), from, from + rec,
+                    ldl_le_p(ram + rec), ldl_le_p(ram + rec + 4));
+    }
+    t.base = base;
     if (!nvram_walk_node(ram, len, &o, "chosen", "nvram-proxy-data", &t)) {
         warn_report("vmapple: gpa 0x%" PRIx64 ": walking the device tree that "
                     "holds the record at gpa 0x%" PRIx64 " stopped at gpa 0x%"
@@ -1272,6 +1503,10 @@ static void nvram_explain(uint8_t *ram, size_t len, size_t rec, uint64_t from,
                     t.fail_raw);
         return;
     }
+    /* nvram_walk_node leaves o one past the last byte of the tree it walked;
+     * explain never set t.size, which is why run 156 stashed "the whole 0 byte
+     * tree" - the walk succeeded, the size was never asked for. */
+    t.size = o - base;
     /* The record this pass was called for is also where the model comes from,
      * if it is a store at all: name field, length word and value, fetched by
      * guest physical address because a 512 KiB value does not stay inside the
@@ -1295,6 +1530,7 @@ static void nvram_explain(uint8_t *ram, size_t len, size_t rec, uint64_t from,
             }
         }
     }
+    t.size = o - base;
     while (o + slack < len && !ram[o + slack]) {
         slack++;
     }
@@ -1321,32 +1557,62 @@ static void nvram_explain(uint8_t *ram, size_t len, size_t rec, uint64_t from,
      * time the tree was known complete, the sweep had moved past it and would
      * not come back for minutes. Growing the tree in the pass that proves it is
      * complete is what closes that gap. */
+    /* MBOOT_NVRAM_WISH names a page to treat as the deferred tree, from the
+     * first report onward. It exists so the append path can be reproduced with
+     * no restore and no bridge at all: run 148 took SIGSEGV eleven seconds into
+     * a boot, having appended to a tree at an address that was wishful rather
+     * than walked, and standing that situation up on demand is the only way to
+     * be handed the faulting frame instead of guessing at it. */
+    if (debug_wish) {
+        nvram_pending_tree = strtoull(debug_wish, NULL, 0);
+    }
     if (!nvram_armed) {
         return;
     }
     if (nvram_rec_len < 0x1000) {
-        nvram_pending_tree = from + base;
-        if (nvram_reported_rec++ < 4) {
+        if (nvram_pending_tree != from + t.base) {
+            warn_report("vmapple: the deferred append now points at gpa 0x%"
+                        PRIx64 ", seen from a record found at gpa 0x%" PRIx64
+                        " in the sweep of %s", from + t.base, from + rec, where);
+        }
+        /* Only a tree that is missing the record is asking for one. Run 165
+         * let the firmware's own copy take this slot - it carries a complete
+         * 524288 byte store of its own - and the deferred append then spent
+         * every store hit in the run growing a tree that had nothing to
+         * receive, while the copy at gpa 0x8ec00000 with no record at all went
+         * unserved. */
+        if (!t.node_has_want) {
+            nvram_pending_tree = from + t.base;
+        }
+        if (nvram_reported_rec++ < 2) {
             warn_report("vmapple: gpa 0x%" PRIx64 ": this tree has %zu bytes of "
-                        "slack to grow into but the store model has not been "
-                        "found yet - the kernel's span is swept before the "
-                        "firmware's and iBoot's only nvram-proxy-data record of "
-                        "store size sits in the second - so the append is "
-                        "deferred to the next sweep that reaches this address",
-                        from + base, slack);
+                        "slack to grow into but the store model is %zu bytes - "
+                        "0 means no nvram-proxy-data record of store size has "
+                        "been copied into the model buffer yet, and the kernel's "
+                        "span is swept before the firmware's, where iBoot's only "
+                        "such record sits - so the append is deferred to the "
+                        "sweep that finds a store record",
+                        from + t.base, slack, nvram_rec_len);
         }
         return;
     }
-    if (nvram_pending_tree && nvram_pending_tree != from + base) {
-        warn_report("vmapple: gpa 0x%" PRIx64 ": a tree asked for a store "
-                    "record here and this window is not the one that holds it, "
-                    "so nothing happens; it will be served when its own window "
-                    "comes round", from);
-        return;
-    }
     if (slack >= nvram_rec_len) {
-        if (nvram_grow_tree(ram, len, "chosen", "nvram-proxy-data", from,
-                            where)) {
+        /* Grow it here, in the window whose bytes this function has already
+         * walked: looking the tree up again by address is what nvram_ram_of
+         * got wrong, and the sweep that proves the tree complete is holding
+         * the only correct pointer to it. */
+        if (nvram_reported_grow++ < 12) {
+            warn_report("vmapple: gpa 0x%" PRIx64 ": this sweep holds the "
+                        "bytes, so the append is made here rather than "
+                        "deferred: the model is %zu bytes, %zu bytes of tree "
+                        "are followed by %zu of slack, /%s holds %u properties "
+                        "ending at offset 0x%zx of the tree, and the tree "
+                        "starts at offset 0x%zx of this window",
+                        from + t.base, nvram_rec_len, t.size, slack, "chosen",
+                        t.node_props, t.node_props_end - t.base, t.base);
+        }
+        if (nvram_grow_here(ram, len, "chosen", "nvram-proxy-data", from,
+                            where, &t, slack)) {
             nvram_armed = false;
             nvram_wrote_once = true;
             nvram_pending_tree = 0;
@@ -1363,8 +1629,151 @@ static void nvram_explain(uint8_t *ram, size_t len, size_t rec, uint64_t from,
  * 125 proved that: it grafted cl4-entropy at 0x8ec01408 in the first sweep of
  * the boot, long before the upload, and the copy it edited was the firmware's
  * own. */
+static const VmappleSpan *vmapple_nvram_spans(unsigned *n);
+
+
+/* Look for the store before looking for the tree. The two live in different
+ * spans, and the kernel's span - the one that holds the device-tree copy the
+ * restore uploads - is swept first, so in every sweep until now the tree was
+ * walked while the model of the store was still unknown, the append deferred,
+ * and by the sweep that found the store the buffer had been written over: run
+ * 168 printed "the store model is 0 bytes" against gpa 0x8ec00000 eleven times
+ * and walked a complete 54664 byte tree twelve times, then found the model at
+ * gpa 0x78fa97d8 and appended to a buffer that no longer held a tree at all -
+ * "1006 of this window's 2048 pages start on what could be a node header, 339
+ * of those were walked, and none is a device tree with a /chosen node", the
+ * walk that got furthest stopping at gpa 0x8ec0c07c on a name field of
+ * "property_name" and a length word of 0x01840103. The store is iBoot's own,
+ * it has sat in the firmware's span since long before bootx, and it does not
+ * move; the upload does not. So get it out of the way first. */
+/* Which sweeps run the all-RAM copy hunt (MBOOT_NVRAM_HUNT=<sweep>; 0 turns
+ * it off). It holds the main loop for most of a second, so it is not
+ * something to do on every sweep; it is the only way to answer whether the
+ * copy that was grown is the copy the kernel reads. */
+static int hunt_at = 40;
+
+/* Every copy of a device tree's nvram-proxy-data record anywhere in the
+ * machine. Run 169 grew the copy at gpa 0x8ec00000 - 82 properties became 83,
+ * a 54664 byte tree became 578988 bytes in a buffer with 993912 bytes of slack
+ * - and IONVRAM still did not come up. That leaves two explanations: the store
+ * is not what the driver is waiting for, or the driver is reading a copy made
+ * somewhere else or before the append. The second is cheap to settle, and this
+ * machine demonstrably holds more than one tree: iBoot's own at gpa
+ * 0x77504000 runs 555676 bytes with 108 properties in /chosen, while the copy
+ * the restore uploaded at gpa 0x8ec00000 runs 54664 with 82. Walking all of RAM
+ * holds the main loop for the better part of a second, so it runs on request
+ * (MBOOT_NVRAM_HUNT=1) and only at a few points in a run. */
+static void nvram_hunt_copies(const char *why)
+{
+    VMAppleMachineState *vms = VMAPPLE_MACHINE(qdev_get_machine());
+    MachineState *ms = MACHINE(vms);
+    uint64_t base = vms->memmap[VMAPPLE_MEM].base;
+    uint64_t pa;
+    int found = 0;
+
+    warn_report("vmapple: %s: hunting every nvram-proxy-data record in the "
+                "machine's %zu MiB of RAM", why, (size_t)(ms->ram_size >> 20));
+    for (pa = base; pa + 0x1000 <= base + ms->ram_size && found < 48;
+         pa += 2u << 20) {
+        size_t len = MIN((uint64_t)(2u << 20), base + ms->ram_size - pa);
+        uint8_t *ram = vmapple_ram(vms, pa, len);
+        size_t off = 0;
+        uint8_t *hit;
+
+        if (!ram) {
+            continue;
+        }
+        while (found < 48 &&
+               (hit = memmem(ram + off, len - off, "nvram-proxy-data", 17))
+               != NULL) {
+            size_t at = (hit - ram) + 32;
+            uint32_t rlen = at + 4 <= len ? ldl_le_p(ram + at) : 0;
+            size_t name_off = (hit - ram) >= 32 ? (size_t)(hit - ram) - 32 : 0;
+
+            off = hit - ram + 1;
+            found++;
+            warn_report("vmapple: copy #%d: a record named at gpa 0x%" PRIx64
+                        " carries a length word of 0x%08x (%u bytes); the value "
+                        "there begins \"%s\" and the 32 bytes before the name "
+                        "are \"%s\"",
+                        found, pa + (hit - ram) - 32, rlen, rlen & INT32_MAX,
+                        nvram_hex32_host(ram + at + 4),
+                        nvram_hex32_host(ram + name_off));
+        }
+    }
+    warn_report("vmapple: the hunt found %d nvram-proxy-data record%s in this "
+                "machine", found, found == 1 ? "" : "s");
+}
+
+static void nvram_seed_model(const char *why)
+{
+    VMAppleMachineState *vms = VMAPPLE_MACHINE(qdev_get_machine());
+    unsigned nspans, i, j;
+    const VmappleSpan *where = vmapple_nvram_spans(&nspans);
+
+    if (nvram_rec_len >= 0x1000) {
+        return;
+    }
+    for (i = 0; i < nspans && nvram_rec_len < 0x1000; i++) {
+        uint64_t from;
+
+        for (from = where[i].from; from < where[i].to &&
+             nvram_rec_len < 0x1000; from += 2u << 20) {
+            size_t len = MIN((uint64_t)(2u << 20), where[i].to - from);
+            uint8_t *ram = vmapple_ram(vms, from, len);
+            size_t off = 0;
+
+            if (!ram) {
+                continue;
+            }
+            for (j = 0; j < G_N_ELEMENTS(vmapple_nvram_store) &&
+                 nvram_rec_len < 0x1000; j++) {
+                const char (*name)[sizeof vmapple_nvram_store[j]] =
+                    &vmapple_nvram_store[j];
+                uint8_t *hit;
+
+                while (nvram_rec_len < 0x1000 &&
+                       (hit = memmem(ram + off, len - off, *name,
+                                     sizeof *name)) != NULL) {
+                    size_t at = (hit - ram) + sizeof *name;
+                    uint32_t rlen = ldl_le_p(ram + at) & INT32_MAX;
+                    uint8_t *whole;
+
+                    off = hit - ram + 1;
+                    if (rlen < 0x1000 ||
+                        rlen > sizeof nvram_rec - 36) {
+                        continue;
+                    }
+                    whole = vmapple_ram(vms, from + at + 4, rlen);
+                    if (!whole) {
+                        continue;
+                    }
+                    memcpy(nvram_rec, hit, 36);
+                    memcpy(nvram_rec + 36, whole, rlen);
+                    nvram_rec_len = 36 + rlen;
+                    warn_report("vmapple: %s: the store model was taken from "
+                                "gpa 0x%" PRIx64 " before any tree is looked "
+                                "for: %zu bytes, the first 16 of the value "
+                                "being 5a 82 02 00 6e 76 72 61 6d, and the "
+                                "append no longer has to wait for a sweep of "
+                                "the firmware's span to come round",
+                                why, from + (hit - ram), nvram_rec_len);
+                }
+            }
+        }
+    }
+    if (nvram_rec_len < 0x1000) {
+        warn_report("vmapple: %s: no record of store size was found in the "
+                    "spans the pass knows about, so the append will have to "
+                    "wait for a sweep after all", why);
+    }
+}
+
 void qemu_vmapple_nvram_arm(void)
 {
+    hunt_at = (int) g_ascii_strtoll(getenv("MBOOT_NVRAM_HUNT") ?
+                                    getenv("MBOOT_NVRAM_HUNT") : "40",
+                                    NULL, 0);
     if (nvram_armed) {
         return;
     }
@@ -1380,12 +1789,19 @@ void qemu_vmapple_nvram_arm(void)
     nvram_cur.off = 0;
     nvram_reported_slack = nvram_reported_have = nvram_reported_insert = 0;
     nvram_reported_rec = nvram_reported_walk = 0;
+    nvram_reported_grow = 0;
     nvram_explained = 0;
+    nvram_explained_window = 0;
     nvram_pending_tree = 0;
+    nvram_seed_model("bootx crossed to the bridge");
     warn_report("vmapple: bootx crossed the link to the bridge: the device-tree "
                 "copy the restore uploaded is about to be read, and the NVRAM "
                 "pass is looking for a store to build there now");
 }
+/* Which sweeps run the all-RAM copy hunt (MBOOT_NVRAM_HUNT=<sweep>; 0 turns
+ * it off). It holds the main loop for most of a second, so it is not
+ * something to do on every sweep; it is the only way to answer whether the
+ * copy that was grown is the copy the kernel reads. */
 static bool nvram_boot_only;
 
 /* The device tree XNU was handed, straight out of its boot arguments:
@@ -1568,6 +1984,11 @@ int vmapple_nvram_geometry(void)
         nvram_cur.running = true;
         nvram_cur.span = 0;
         nvram_cur.off = 0;
+        nvram_explained_window = 0;
+        if (hunt_at && (sweeps == hunt_at || sweeps == hunt_at * 3)) {
+            nvram_hunt_copies("a while after the insert, when the kernel "
+                              "should have made whatever copy it makes");
+        }
         if (sweeps == 1 || sweeps % 200 == 0) {
             warn_report("vmapple: NVRAM sweep %d: searching %s in %u MiB "
                         "windows, one per poll tick to start with and then one "
@@ -1731,6 +2152,37 @@ int vmapple_nvram_geometry(void)
                             memcpy(nvram_rec, hit, 36);
                             memcpy(nvram_rec + 36, whole, len & INT32_MAX);
                             nvram_rec_len = 36 + (len & INT32_MAX);
+                            /* The model exists now. If a tree asked for it in
+                             * an earlier pass - runs 144 to 146 all printed the
+                             * slack and the refusal, eight store hits later -
+                             * serve that request here rather than waiting for a
+                             * sweep to come back around two minutes later. */
+                            if (nvram_pending_tree) {
+                                warn_report("vmapple: gpa 0x%" PRIx64 ": the "
+                                            "store model is now %zu bytes, and "
+                                            "the tree at gpa 0x%" PRIx64 ", "
+                                            "whose first 32 bytes read \"%s\", "
+                                            "asked for it: appending there",
+                                            from + (hit - ram), nvram_rec_len,
+                                            nvram_pending_tree,
+                                            nvram_hex32(nvram_pending_tree));
+                                uint64_t asked = nvram_pending_tree;
+
+                                if (nvram_grow_at(asked,
+                                                  "the copy the kernel reads")) {
+                                    nvram_armed = false;
+                                    nvram_wrote_once = true;
+                                }
+                                /* Growing is not always possible and a tree
+                                 * that said no will say no again: run 166 made
+                                 * this same call 33 times against gpa
+                                 * 0x78760000. The sweep that walks the asking
+                                 * tree's own window is the one holding the
+                                 * bytes, so it is the one that grows it. */
+                                if (nvram_pending_tree == asked) {
+                                    nvram_pending_tree = 0;
+                                }
+                            }
                         }
                     }
                 }
