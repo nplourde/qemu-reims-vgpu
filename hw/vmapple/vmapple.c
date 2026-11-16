@@ -1024,12 +1024,15 @@ static size_t nvram_rec_len;
  * record goes. */
 struct nvram_tree {
     size_t base;              /* offset in the window of the tree's first u32 */
+    size_t fail;              /* where a walk that failed stopped, +0 if none */
+    uint32_t fail_raw;        /* the length word that could not be stepped */
+    char fail_name[33];       /* and the 32-byte name field it was reading */
     size_t size;              /* bytes the walk consumed */
     size_t node_hdr;          /* offset of the wanted node's header */
     size_t node_props_end;    /* offset past the wanted node's last record */
     uint32_t node_props;
     bool node;
-    bool node_has_want;       /* the wanted record is already a property */
+    bool node_has_want;       /* the wanted record is a property somewhere */
 };
 
 static bool nvram_walk_node(const uint8_t *ram, size_t max, size_t *o,
@@ -1041,9 +1044,12 @@ static bool nvram_walk_node(const uint8_t *ram, size_t max, size_t *o,
     uint32_t i;
     size_t hdr = *o;
     size_t myname = 0;
-    bool mine = false;
 
     if (hdr + 8 > max || nprops > 0x400 || nchildren > 0x400) {
+        t->fail = hdr;
+        t->fail_raw = ldl_le_p(ram + hdr);
+        snprintf(t->fail_name, sizeof t->fail_name, "%s",
+                 (const char *)ram + hdr);
         return false;
     }
     *o += 8;
@@ -1051,16 +1057,21 @@ static bool nvram_walk_node(const uint8_t *ram, size_t max, size_t *o,
         uint32_t len;
 
         if (*o + 36 > max) {
+            t->fail = *o;
             return false;
         }
         len = ldl_le_p(ram + *o + 32) & INT32_MAX;
         if (len > max || *o + 36 + (size_t)len > max) {
+            t->fail = *o;
+            t->fail_raw = ldl_le_p(ram + *o + 32);
+            memcpy(t->fail_name, ram + *o, 32);
+            t->fail_name[32] = '\0';
             return false;
         }
         if (!myname && !memcmp(ram + *o, "name", 5)) {
             myname = *o + 36;
         }
-        if (mine && want_record &&
+        if (want_record &&
             !memcmp(ram + *o, want_record, strlen(want_record))) {
             t->node_has_want = true;
         }
@@ -1071,7 +1082,6 @@ static bool nvram_walk_node(const uint8_t *ram, size_t max, size_t *o,
         t->node_hdr = hdr;
         t->node_props_end = *o;
         t->node_props = nprops;
-        mine = true;
     }
     for (i = 0; i < nchildren; i++) {
         if (!nvram_walk_node(ram, max, o, want_name, want_record, t)) {
@@ -1110,6 +1120,50 @@ static bool nvram_find_tree(const uint8_t *ram, size_t len, const char *node,
         return true;
     }
     return false;
+}
+
+/* Say what happens when the tree that holds a found record is walked from the
+ * page boundary that record sits on. Run 133 is the reason this exists: the
+ * pass found the geometry records at 0x8ec009f4, 0x8ec00d88 and 0x8ec00f04 -
+ * which are the offsets the DeviceTree the restore uploaded has them at - but
+ * no tree in either kernel-span window passed the walk, so the append that
+ * would have needed that walk said nothing at all and the run gave no hint of
+ * which of the two is true. A walk that fails says where it stopped, and the
+ * name field and length word it stopped on; a walk that succeeds says how long
+ * the tree is, where /chosen's property list ends, and how much zero follows,
+ * which is what an insert has to fit in. */
+static void nvram_explain(uint8_t *ram, size_t len, size_t rec, uint64_t from)
+{
+    static int explained;
+    struct nvram_tree t = { 0 };
+    size_t base = rec & ~(size_t)(0x1000 - 1);
+    size_t o = base;
+    size_t slack = 0;
+
+    if (explained >= 6 || base + 8 > len) {
+        return;
+    }
+    explained++;
+    if (!nvram_walk_node(ram, len, &o, "chosen", "nvram-proxy-data", &t)) {
+        warn_report("vmapple: gpa 0x%" PRIx64 ": walking the device tree that "
+                    "holds the record at gpa 0x%" PRIx64 " stopped at gpa 0x%"
+                    PRIx64 ": the 32 bytes there are \"%s\" and the length "
+                    "word after them is 0x%08" PRIx32 ", which no property "
+                    "list of this shape can step over",
+                    from + base, from + rec, from + t.fail, t.fail_name,
+                    t.fail_raw);
+        return;
+    }
+    while (o + slack < len && !ram[o + slack]) {
+        slack++;
+    }
+    warn_report("vmapple: gpa 0x%" PRIx64 ": the device tree there is %zu "
+                "bytes, its /chosen node has %u properties ending at gpa 0x%"
+                PRIx64 ", it %s a nvram-proxy-data record, and %zu bytes of "
+                "zero follow the tree",
+                from + base, o - base, t.node_props,
+                from + t.node_props_end, t.node_has_want ? "has" : "has no",
+                slack);
 }
 
 /* Append the modelled record to /chosen of a tree in this window, if the tree
@@ -1415,6 +1469,7 @@ int vmapple_nvram_geometry(void)
                             (len & INT32_MAX) == 1 ? "" : "s", val,
                             len & (uint32_t)0x80000000 ? ", top bit set" : "");
                 seen++;
+                nvram_explain(ram, to - from, hit - ram, from);
                 /* MBOOT_NVRAM_BANK=0 forces the bank index, whatever it was.
                  * The reason to try it: the tree says nvram-bank-count 2 and
                  * nvram-bank-size 0x80000, which is two banks of 512 KiB, and
