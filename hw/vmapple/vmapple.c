@@ -1705,11 +1705,73 @@ static void nvram_hunt_copies(const char *why)
                 "machine", found, found == 1 ? "" : "s");
 }
 
+/* The other direction from a deferred append: the model was just found, so go
+ * and look for a tree that wants it, right now, in the spans this pass is not
+ * standing in. Runs 168 and 170 show why the deferral cannot work on its own:
+ * the kernel's span is swept first, so the tree is always walked while the
+ * model is unknown, and by the sweep that learns the model the upload has
+ * written over the buffer - run 168 walked a complete 54664 byte tree twelve
+ * times and then, once the model was known, "1006 of this window's 2048 pages
+ * start on what could be a node header, 339 of those were walked, and none is
+ * a device tree with a /chosen node". Neither the model nor the tree is the
+ * problem; the two are simply never known in the same sweep. So when the store
+ * turns up, do not remember an address and hope: walk the spans that hold the
+ * copy the restore uploaded, in this breath. Run 169 caught that moment once
+ * out of eleven boots. */
+static bool nvram_grow_other_spans(uint64_t window, const char *why)
+{
+    unsigned n, i;
+    const VmappleSpan *where = vmapple_nvram_spans(&n);
+    VMAppleMachineState *vms = VMAPPLE_MACHINE(qdev_get_machine());
+
+    if (nvram_rec_len < 0x1000) {
+        return false;
+    }
+    for (i = 0; i < n; i++) {
+        uint64_t from;
+
+        for (from = where[i].from; from < where[i].to; from += 2u << 20) {
+            size_t len = MIN((uint64_t)(2u << 20), where[i].to - from);
+            uint8_t *ram = vmapple_ram(vms, from, len);
+
+            if (!ram || (from < window + len && window < from + len)) {
+                continue;
+            }
+            if (nvram_grow_tree(ram, len, "chosen", "nvram-proxy-data", from,
+                                why)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 static void nvram_seed_model(const char *why)
 {
     VMAppleMachineState *vms = VMAPPLE_MACHINE(qdev_get_machine());
+    MachineState *ms = MACHINE(vms);
     unsigned nspans, i, j;
     const VmappleSpan *where = vmapple_nvram_spans(&nspans);
+    VmappleSpan all[2];
+    gint64 t0 = g_get_monotonic_time();
+
+    /* The two spans the pass knows about are where the store was last seen,
+     * which is not the same as where it is when bootx arms the pass: run 171
+     * found nothing in them and printed "no record of store size was found in
+     * the spans the pass knows about". Searching the whole machine is four GiB
+     * of memmem and measured 27278 ms (run 172), which holds the main loop for
+     * that long at the exact moment the link has just come up - and it still
+     * found no record, because at bootx the store does not exist yet: the hunt
+     * at the insert finds it at gpa 0x782fd7b8 later in the same run. So the
+     * wide search is available under MBOOT_NVRAM_SEED=all for measuring where
+     * the store first appears, and off by default. */
+    if (g_strcmp0(getenv("MBOOT_NVRAM_SEED"), "all") == 0) {
+        all[0] = (VmappleSpan) { vms->memmap[VMAPPLE_MEM].base,
+                                 vms->memmap[VMAPPLE_MEM].base +
+                                 ms->ram_size };
+        where = all;
+        nspans = 1;
+    }
 
     if (nvram_rec_len >= 0x1000) {
         return;
@@ -1762,10 +1824,11 @@ static void nvram_seed_model(const char *why)
             }
         }
     }
+    warn_report("vmapple: %s: the search for the store took %" G_GINT64_FORMAT
+                " ms", why, (g_get_monotonic_time() - t0) / 1000);
     if (nvram_rec_len < 0x1000) {
-        warn_report("vmapple: %s: no record of store size was found in the "
-                    "spans the pass knows about, so the append will have to "
-                    "wait for a sweep after all", why);
+        warn_report("vmapple: %s: no record of store size was found, so the "
+                    "append will have to wait for a sweep after all", why);
     }
 }
 
@@ -2157,6 +2220,16 @@ int vmapple_nvram_geometry(void)
                              * slack and the refusal, eight store hits later -
                              * serve that request here rather than waiting for a
                              * sweep to come back around two minutes later. */
+                            if (!nvram_wrote_once &&
+                                !nvram_grow_other_spans(
+                                    from, "the sweep that found the store, "
+                                    "walked on the strength of finding it")) {
+                                warn_report("vmapple: gpa 0x%" PRIx64 ": no "
+                                            "tree in the other spans will take "
+                                            "the record; falling back to the "
+                                            "deferred append",
+                                            from + (hit - ram));
+                            }
                             if (nvram_pending_tree) {
                                 warn_report("vmapple: gpa 0x%" PRIx64 ": the "
                                             "store model is now %zu bytes, and "
