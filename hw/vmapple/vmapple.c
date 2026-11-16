@@ -1012,8 +1012,9 @@ static size_t nvram_reported_rec, nvram_reported_walk;
  *
  * The record is 36 bytes plus the store, and iBoot's store is 0x80000 bytes,
  * so the record is 524324 bytes. The copy the kernel reads is 54664 bytes at
- * gpa 0x8ec00000 and is followed by 578951 bytes of zero, which is the slack
- * iBoot's own tree grew into; 524324 of that slack is what the record needs. */
+ * gpa 0x8ec00000 and runs 134 and 140 measured 993912 bytes of zero following
+ * it, which is well past the 524324 the record needs. The firmware's own copy
+ * at 0x78c4c000 has no slack at all, because it carries its store inline. */
 static uint8_t nvram_rec[36 + 0x80000];
 static size_t nvram_rec_len;
 
@@ -1141,50 +1142,6 @@ static bool nvram_find_tree(const uint8_t *ram, size_t len, const char *node,
     return false;
 }
 
-/* Say what happens when the tree that holds a found record is walked from the
- * page boundary that record sits on. Run 133 is the reason this exists: the
- * pass found the geometry records at 0x8ec009f4, 0x8ec00d88 and 0x8ec00f04 -
- * which are the offsets the DeviceTree the restore uploaded has them at - but
- * no tree in either kernel-span window passed the walk, so the append that
- * would have needed that walk said nothing at all and the run gave no hint of
- * which of the two is true. A walk that fails says where it stopped, and the
- * name field and length word it stopped on; a walk that succeeds says how long
- * the tree is, where /chosen's property list ends, and how much zero follows,
- * which is what an insert has to fit in. */
-static void nvram_explain(uint8_t *ram, size_t len, size_t rec, uint64_t from)
-{
-    static int explained;
-    struct nvram_tree t = { 0 };
-    size_t base = rec & ~(size_t)(0x1000 - 1);
-    size_t o = base;
-    size_t slack = 0;
-
-    if (explained >= 6 || base + 8 > len) {
-        return;
-    }
-    explained++;
-    if (!nvram_walk_node(ram, len, &o, "chosen", "nvram-proxy-data", &t)) {
-        warn_report("vmapple: gpa 0x%" PRIx64 ": walking the device tree that "
-                    "holds the record at gpa 0x%" PRIx64 " stopped at gpa 0x%"
-                    PRIx64 ": the 32 bytes there are \"%s\" and the length "
-                    "word after them is 0x%08" PRIx32 ", which no property "
-                    "list of this shape can step over",
-                    from + base, from + rec, from + t.fail, t.fail_name,
-                    t.fail_raw);
-        return;
-    }
-    while (o + slack < len && !ram[o + slack]) {
-        slack++;
-    }
-    warn_report("vmapple: gpa 0x%" PRIx64 ": the device tree there is %zu "
-                "bytes, its /chosen node has %u properties ending at gpa 0x%"
-                PRIx64 ", it %s a nvram-proxy-data record, and %zu bytes of "
-                "zero follow the tree",
-                from + base, o - base, t.node_props,
-                from + t.node_props_end, t.node_has_want ? "has" : "has no",
-                slack);
-}
-
 /* Append the modelled record to /chosen of a tree in this window, if the tree
  * has no such property yet and the slack after the tree can hold it. */
 static bool nvram_grow_tree(uint8_t *ram, size_t len, const char *node,
@@ -1264,6 +1221,77 @@ static bool nvram_grow_tree(uint8_t *ram, size_t len, const char *node,
                 t.node_props, t.node_props + 1, t.size + nvram_rec_len, slack);
     return true;
 }
+
+/* Say what happens when the tree that holds a found record is walked from the
+ * page boundary that record sits on. Run 133 is the reason this exists: the
+ * pass found the geometry records at 0x8ec009f4, 0x8ec00d88 and 0x8ec00f04 -
+ * which are the offsets the DeviceTree the restore uploaded has them at - but
+ * no tree in either kernel-span window passed the walk, so the append that
+ * would have needed that walk said nothing at all and the run gave no hint of
+ * which of the two is true. A walk that fails says where it stopped, and the
+ * name field and length word it stopped on; a walk that succeeds says how long
+ * the tree is, where /chosen's property list ends, and how much zero follows,
+ * which is what an insert has to fit in - and, since run 140, where the insert
+ * itself happens, because this pass is the only moment the tree is known to be
+ * complete. */
+static void nvram_explain(uint8_t *ram, size_t len, size_t rec, uint64_t from,
+                          const char *where)
+{
+    static int explained;
+    struct nvram_tree t = { 0 };
+    size_t base = rec & ~(size_t)(0x1000 - 1);
+    size_t o = base;
+    size_t slack = 0;
+
+    if (explained >= 6 || base + 8 > len) {
+        return;
+    }
+    explained++;
+    if (!nvram_walk_node(ram, len, &o, "chosen", "nvram-proxy-data", &t)) {
+        warn_report("vmapple: gpa 0x%" PRIx64 ": walking the device tree that "
+                    "holds the record at gpa 0x%" PRIx64 " stopped at gpa 0x%"
+                    PRIx64 ": the 32 bytes there are \"%s\" and the length "
+                    "word after them is 0x%08" PRIx32 ", which no property "
+                    "list of this shape can step over",
+                    from + base, from + rec, from + t.fail, t.fail_name,
+                    t.fail_raw);
+        return;
+    }
+    while (o + slack < len && !ram[o + slack]) {
+        slack++;
+    }
+    warn_report("vmapple: gpa 0x%" PRIx64 ": the device tree there is %zu "
+                "bytes, its /chosen node has %u properties ending at gpa 0x%"
+                PRIx64 ", it %s a nvram-proxy-data record, and %zu bytes of "
+                "zero follow the tree",
+                from + base, o - base, t.node_props,
+                from + t.node_props_end, t.node_has_want ? "has" : "has no",
+                slack);
+
+    /* And here is where the append belongs.
+     *
+     * A sweep of the two kernel spans is one window per poll tick, and once 200
+     * ticks have gone by the gap between sweeps is 500 ms. bootx - the command
+     * that tells the firmware to start loading the ramdisk, the DeviceTree and
+     * the kernelcache, and the point at which the pass is armed - goes out about
+     * two minutes before the last of that upload lands. Run 140 measured both
+     * halves of what follows: six times the geometry records were found in this
+     * window and each time explain had already walked a complete tree there
+     * with 993912 bytes of slack, while the append had visited that same window
+     * earlier in the sweep and found only 47 of its 352 candidate pages
+     * walkable, because the DeviceTree was still arriving byte by byte. By the
+     * time the tree was known complete, the sweep had moved past it and would
+     * not come back for minutes. Growing the tree in the pass that proves it is
+     * complete is what closes that gap. */
+    if (nvram_armed && slack >= nvram_rec_len) {
+        if (nvram_grow_tree(ram, len, "chosen", "nvram-proxy-data", from,
+                            where)) {
+            nvram_armed = false;
+            nvram_wrote_once = true;
+        }
+    }
+}
+
 
 
 /* The moment worth waiting for is not a time, it is a command: the restore's
@@ -1519,16 +1547,6 @@ int vmapple_nvram_geometry(void)
                  * equals adler32(store[0x14:0x80000]) over the store it sits
                  * in. Every guess this run does not have to make is a guess
                  * the next run can be asked about instead. */
-                if (nvram_armed &&
-                    g_str_equal(getenv("MBOOT_NVRAM_V3") ?: "", "insert")) {
-                    if (nvram_grow_tree(ram, to - from, "chosen",
-                                        "nvram-proxy-data", from,
-                                        vmapple_nvram_where_label[i])) {
-                        nvram_armed = false;
-                        nvram_wrote_once = true;
-                    }
-                }
-
         for (j = 0; j < G_N_ELEMENTS(vmapple_nvram_geom); j++) {
             const char (*name)[sizeof vmapple_nvram_geom[j].name] =
                 &vmapple_nvram_geom[j].name;
@@ -1550,7 +1568,10 @@ int vmapple_nvram_geometry(void)
                             (len & INT32_MAX) == 1 ? "" : "s", val,
                             len & (uint32_t)0x80000000 ? ", top bit set" : "");
                 seen++;
-                nvram_explain(ram, to - from, hit - ram, from);
+                if (g_str_equal(getenv("MBOOT_NVRAM_V3") ?: "", "insert")) {
+                    nvram_explain(ram, to - from, hit - ram, from,
+                                  vmapple_nvram_where_label[i]);
+                }
                 /* MBOOT_NVRAM_BANK=0 forces the bank index, whatever it was.
                  * The reason to try it: the tree says nvram-bank-count 2 and
                  * nvram-bank-size 0x80000, which is two banks of 512 KiB, and
