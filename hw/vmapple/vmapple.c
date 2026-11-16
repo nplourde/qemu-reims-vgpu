@@ -950,6 +950,55 @@ static uint32_t vmapple_adler32(const uint8_t *p, size_t n)
     return (b << 16) | a;
 }
 
+/* The sweep's cursor and its throttle, at file scope so that the one-shot
+ * pass over the tree the kernel was actually handed (vmapple_nvram_boot_tree)
+ * can put its own span in and put the cursor back afterwards. */
+static struct {
+    unsigned span;
+    uint64_t off;
+    bool running;
+} nvram_cur;
+static gint64 nvram_last_us;
+static bool nvram_wrote_once;
+static VmappleSpan nvram_boot_span;
+static bool nvram_boot_only;
+
+/* The device tree XNU was handed, straight out of its boot arguments:
+ * deviceTreeP at +0x60, virtBase at +0x08, physBase at +0x10, deviceTreeLength
+ * at +0x68 - the same pairing vmapple_no_sep walks to append /filesystems.
+ * Search exactly that and the question "which copy does the kernel read?"
+ * stops being a guess: every NVRAM record found elsewhere is circumstantial.
+ * Run 115's dump showed two property-record sets in the low 2 GiB, one at
+ * 0x775e8xxx carrying the 512 KiB store and one at 0x8ec00xxx carrying the
+ * geometry but no store property at all; run 114 and run 117 found no record
+ * anywhere in the configured spans, because the firmware's tree moves from run
+ * to run (0x775e97d8, 0x777f97d8) and a hardcoded span is a snapshot of one
+ * boot. */
+static void vmapple_nvram_boot_tree(const uint8_t *args)
+{
+    uint64_t pa = ldq_le_p(args + 0x60) - ldq_le_p(args + 8) +
+                  ldq_le_p(args + 16);
+    uint64_t len = ldl_le_p(args + 0x68);
+    typeof(nvram_cur) save = nvram_cur;
+    gint64 save_last = nvram_last_us;
+
+    nvram_boot_span.from = pa;
+    nvram_boot_span.to = pa + ROUND_UP(len, 16 * KiB);
+    nvram_boot_only = true;
+    nvram_cur.span = 0;
+    nvram_cur.off = 0;
+    nvram_cur.running = false;
+    nvram_last_us = 0;            /* the one-shot is not throttled */
+    warn_report("vmapple: the device tree the kernel was handed is at gpa 0x%"
+                PRIx64 " (%" PRId64 " bytes, rounded up to 0x%" PRIx64 "): "
+                "searching that rather than a span that happened to hold a "
+                "copy in some other boot", pa, len, nvram_boot_span.to - pa);
+    vmapple_nvram_geometry();
+    nvram_boot_only = false;
+    nvram_cur = save;
+    nvram_last_us = save_last;
+}
+
 /* MBOOT_NVRAM_WHERE="from:to[,from:to]" replaces the spans the sweep searches.
  * Why this exists: the firmware's tree copy moves from run to run, and in run
  * 114 the copy was inside NEITHER configured span - the sweep announced itself
@@ -982,6 +1031,10 @@ static const VmappleSpan *vmapple_nvram_spans(unsigned *n)
         }
         g_strfreev(parts);
     }
+    if (nvram_boot_only) {
+        *n = 1;
+        return &nvram_boot_span;
+    }
     *n = nover ? nover : G_N_ELEMENTS(vmapple_nvram_where);
     return nover ? over : vmapple_nvram_where;
 }
@@ -999,7 +1052,6 @@ int vmapple_nvram_geometry(void)
         return 0;
     }
     int seen = 0, i, j;
-    static bool wrote_once;   /* a MBOOT_NVRAM_W pass that actually wrote */
 
     /* Searching all of guest memory costs 30 s or more with the main loop
      * held, which is long enough for a guest driver to time out (run 60), so
@@ -1019,11 +1071,6 @@ int vmapple_nvram_geometry(void)
      * window is 2 MB - about 10 ms of searching per needle - and the poll timer
      * calls this again for the next one. A sweep spans ticks rather than owning
      * one. */
-    static struct {
-        unsigned span;
-        uint64_t off;
-        bool running;
-    } cur;
     static unsigned sweeps;
     unsigned nwhere;
     const VmappleSpan *where = vmapple_nvram_spans(&nwhere);
@@ -1052,7 +1099,6 @@ int vmapple_nvram_geometry(void)
      * windows a second at ~36 ms each is well under a tenth of the loop, and a
      * whole sweep takes eight and a half seconds, which is fine for patching a
      * tree copy that appears late. */
-    static gint64 last_us;
 
     /* One window per half second of host time, unconditionally: the first sweep
      * included, because 17 windows back to back is still two thirds of a second
@@ -1069,21 +1115,21 @@ int vmapple_nvram_geometry(void)
          * runs 115 and 116 are the first two that never got the ramdisk onto
          * the bus after bootx while the pass was running - where runs 109 to
          * 114, same knobs, did. */
-        gint64 gap = wrote_once ?
+        gint64 gap = nvram_wrote_once ?
                      (g_str_equal(getenv("MBOOT_NVRAM_ONCE") ?: "", "1") ?
                       G_MAXINT64 : 5000000) : 500000;
 
-        if (last_us && now_us - last_us < gap) {
+        if (nvram_last_us && now_us - nvram_last_us < gap) {
             return 0;
         }
-        last_us = now_us;
+        nvram_last_us = now_us;
     }
 
-    if (!cur.running) {
+    if (!nvram_cur.running) {
         sweeps++;
-        cur.running = true;
-        cur.span = 0;
-        cur.off = 0;
+        nvram_cur.running = true;
+        nvram_cur.span = 0;
+        nvram_cur.off = 0;
         if (sweeps == 1 || sweeps % 200 == 0) {
             warn_report("vmapple: NVRAM sweep %d: searching %s in %u MiB "
                         "windows, one per poll tick to start with and then one "
@@ -1096,21 +1142,21 @@ int vmapple_nvram_geometry(void)
         }
     }
 
-    for (i = cur.span; i < nspans; i++) {
+    for (i = nvram_cur.span; i < nspans; i++) {
         uint64_t from = all ? vms->memmap[VMAPPLE_MEM].base : where[i].from;
         uint64_t to;
 
-        from += cur.off;
+        from += nvram_cur.off;
         to = MIN(span_end[i], from + WINDOW);
         uint8_t *ram = vmapple_ram(vms, from, to - from), *hit;
         uint64_t off;
 
         if (!ram) {
             if (to >= span_end[i]) {
-                cur.span = i + 1;
-                cur.off = 0;
+                nvram_cur.span = i + 1;
+                nvram_cur.off = 0;
             } else {
-                cur.off += WINDOW;
+                nvram_cur.off += WINDOW;
             }
             break;
         }
@@ -1283,7 +1329,7 @@ int vmapple_nvram_geometry(void)
                                         "0x%08x", from + (hit - ram), o,
                                         ldl_le_p(store + o), (guint32) v);
                             stl_le_p(store + o, const_le32((uint32_t) v));
-                            wrote_once = true;
+                            nvram_wrote_once = true;
                         }
                         g_strfreev(parts);
                         /* MBOOT_NVRAM_ADLER=0 leaves the header alone. The
@@ -1304,6 +1350,92 @@ int vmapple_nvram_geometry(void)
                                     "0x%08x -> 0x%08x after the MBOOT_NVRAM_W "
                                     "writes", from + (hit - ram), oadl,
                                     ldl_le_p(store + 0x10));
+                    }
+                }
+                /* MBOOT_NVRAM_V3=<property> turns a property the tree already
+                 * carries into the whole-store `nvram-raw` the kernel's NVRAM
+                 * factory asks for, and gives it a V3 header of the length the
+                 * property says it has.
+                 *
+                 * Why this and not a rename of nvram-proxy-data: the tree the
+                 * kernel was handed - read out of its boot arguments in
+                 * vmapple_nvram_boot_tree, and found in RAM at 0x8ec00000 in
+                 * run 115 - carries the NVRAM geometry (nvram-bank-size
+                 * 0x80000, nvram-bank-count 2, nvram-current-bank 1) inside the
+                 * node whose AAPL,phandle is 4, and no store property at all.
+                 * That node is /chosen: boot-nonce, random-seed,
+                 * boot-manifest-hash, secure-boot, firmware-version. So every
+                 * edit made in the other copy, at 0x775e97d8 in run 115 and
+                 * 0x777f97d8 in run 116, landed in a tree nothing reads, which
+                 * is why five runs of store surgery changed nothing.
+                 *
+                 * The kernel's own words for the absence are already predicted
+                 * by the code: w22 is the length of the property it is looking
+                 * for (0x3bf04c), `cbz w22` at 0x3bf050 goes straight to the
+                 * block that logs "NVRAM size is 0 bytes, possibly due to bad
+                 * config with iBoot + xnu mismatch", and no handler means no
+                 * IONVRAM service means ramrod_wait_for_nvram times out.
+                 *
+                 * A new property cannot be inserted without shifting the rest
+                 * of the tree and a 512 KiB value has nowhere to go - the copy
+                 * is padded only to its 16 KiB page. An existing property with
+                 * a value of the right size can be renamed in place and its
+                 * value rewritten, which moves nothing. cl4-entropy (128 zero
+                 * bytes) is the default sacrifice; chosen's osenvironment
+                 * ("upgrade") carries meaning for the installer, and
+                 * firmware-version and boot-manifest-hash carry meaning for the
+                 * restore, so the choice is a knob rather than a judgement.
+                 *
+                 * The header is written from the parser at 0xfffffe00083c2830,
+                 * which for a V3 store requires the length of the property to
+                 * equal the word at +0x04, wants "NVV3" (0x4E565633 read big
+                 * endian) at +0x00 and 1 at +0x0e, then copies +0x08, +0x10 and
+                 * (+0x14 - 0x18) into the handler. Every field is set from the
+                 * length, so the two size checks - the parser's and the one at
+                 * 0x3bf414 that compares the handler's +8 with the property
+                 * length - agree by construction. */
+                {
+                    const char *give = getenv("MBOOT_NVRAM_V3");
+
+                    if (give && *give && strlen(give) < 32) {
+                        uint8_t needle[32];
+                        uint8_t *val;
+                        size_t vlen;
+
+                        memset(needle, 0, sizeof needle);
+                        memcpy(needle, give, strlen(give));
+                        off = 0;
+                        while ((hit = memmem(ram + off, (to - from) - off,
+                                             needle, sizeof needle)) != NULL) {
+                            uint64_t pat = (hit - ram) + sizeof needle;
+                            uint32_t plen = ldl_le_p(ram + pat);
+                            static const char raw32[32] = "nvram-raw";
+
+                            off = pat;
+                            plen &= INT32_MAX;
+                            if (plen < 0x20 || pat + 4 + plen > to - from) {
+                                continue;
+                            }
+                            val = ram + pat + 4;
+                            vlen = plen;
+                            memset(val, 0, vlen);
+                            stl_le_p(val + 0x00, const_le32(0x4E565633));
+                            stl_le_p(val + 0x04, const_le32((uint32_t) plen));
+                            stl_le_p(val + 0x08, const_le32((uint32_t) plen));
+                            stl_le_p(val + 0x0c, const_le32(0x00010000));
+                            stl_le_p(val + 0x14, const_le32((uint32_t) plen));
+                            memset(hit, 0, sizeof needle);
+                            memcpy(hit, raw32, sizeof raw32);
+                            warn_report("vmapple: gpa 0x%" PRIx64 " %s is now "
+                                        "a %zu byte nvram-raw store: V3 header "
+                                        "with the size at +0x04 set to the "
+                                        "property's own length, because the "
+                                        "tree the kernel reads has NVRAM "
+                                        "geometry and no store, and the "
+                                        "factory's first word about that is "
+                                        "\"NVRAM size is 0 bytes\"",
+                                        from + (hit - ram), give, vlen);
+                        }
                     }
                 }
                 if (g_str_equal(getenv("MBOOT_NVRAM_RAW") ?: "", "1") &&
@@ -1338,15 +1470,15 @@ int vmapple_nvram_geometry(void)
          * because the poll tick is where the emulated USB device model gets to
          * run and the ramdisk is enumerating at exactly this moment. */
         if (to >= span_end[i]) {
-            cur.span = i + 1;
-            cur.off = 0;
+            nvram_cur.span = i + 1;
+            nvram_cur.off = 0;
         } else {
-            cur.off += WINDOW;
+            nvram_cur.off += WINDOW;
         }
         break;
     }
 
-    cur.running = cur.span < nspans;
+    nvram_cur.running = nvram_cur.span < nspans;
 
     /* What the pass costs the guest. The scan is a memmem over the spans, run
      * with the main loop held - and the main loop is where the emulated USB
@@ -1359,7 +1491,7 @@ int vmapple_nvram_geometry(void)
     {
         static unsigned reports;
 
-        if ((seen || !cur.running) && reports < 40) {
+        if ((seen || !nvram_cur.running) && reports < 40) {
             reports++;
             warn_report("vmapple: the NVRAM pass looked at %u record%s in this "
                         "window and held the main loop for %" PRId64 " ms",
@@ -1367,7 +1499,7 @@ int vmapple_nvram_geometry(void)
                         (g_get_monotonic_time() - t0) / 1000);
         }
     }
-    if (!seen && !cur.running) {
+    if (!seen && !nvram_cur.running) {
         warn_report("vmapple: no padded NVRAM property record in the spans a "
                     "device-tree copy has been seen in: a kernel reading these "
                     "copies has no geometry and no store to build a service "
@@ -1486,6 +1618,7 @@ static void vmapple_handoff_poll(void *opaque)
     }
 
     vmapple_no_sep(vms, args);
+    vmapple_nvram_boot_tree(args);
     vmapple_ncm_self_configure(NULL);
     vmapple_nvram_geometry();
     vmapple_skip_pac_waits(kernel, top - base);
