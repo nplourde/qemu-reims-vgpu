@@ -1209,6 +1209,8 @@ static uint8_t *nvram_ram_of(uint64_t pa, size_t *len)
 }
 
 /* The 32 bytes at a host address, for the log. */
+static void nvram_model_dump(void);
+
 static const char *nvram_hex32_host(const uint8_t *p)
 {
     static char hex[3 * 32 + 2] = { 0 };
@@ -1527,6 +1529,7 @@ static void nvram_explain(uint8_t *ram, size_t len, size_t rec, uint64_t from,
                 memcpy(nvram_rec, ram + hit, 36);
                 memcpy(nvram_rec + 36, whole, rlen);
                 nvram_rec_len = 36 + rlen;
+                nvram_model_dump();
             }
         }
     }
@@ -1746,6 +1749,70 @@ static bool nvram_grow_other_spans(uint64_t window, const char *why)
     return false;
 }
 
+/* The store that iBoot builds does not exist when bootx arms the pass: run 172
+ * searched all 4096 MiB at that moment, taking 27278 ms, and found nothing.
+ * That makes the one question left about the append impossible to answer in a
+ * single boot, because in every boot the record is written after the kernel
+ * has read the tree. So carry the record across boots: MBOOT_NVRAM_DUMP=<path>
+ * writes the captured record to a file the first time a sweep captures one, and
+ * MBOOT_NVRAM_MODEL=<path> reads it back at bootx, before any tree is walked.
+ * The file is 524324 bytes: the 32-byte name field, the length word and the
+ * 524288 byte store, byte for byte as the firmware wrote them. A run that
+ * starts from the file has a complete store in the copy the kernel reads
+ * before the kernel reads it, which is the difference between "the store is
+ * not what IONVRAM waits for" and "the store arrived 15 seconds too late". */
+static void nvram_model_dump(void)
+{
+    const char *path = getenv("MBOOT_NVRAM_DUMP");
+    static bool done;
+
+    if (!path || !*path || done || nvram_rec_len < 0x1000) {
+        return;
+    }
+    done = true;
+    if (g_file_set_contents(path, (const char *) nvram_rec, nvram_rec_len,
+                            NULL)) {
+        warn_report("vmapple: the captured %zu byte nvram-proxy-data record "
+                    "was written to %s", nvram_rec_len, path);
+    } else {
+        warn_report("vmapple: the %zu byte record could not be written to %s",
+                    nvram_rec_len, path);
+    }
+}
+
+static void nvram_model_load(void)
+{
+    const char *path = getenv("MBOOT_NVRAM_MODEL");
+    char *buf = NULL;
+    gsize n = 0;
+
+    if (!path || !*path || nvram_rec_len >= 0x1000) {
+        return;
+    }
+    if (!g_file_get_contents(path, &buf, &n, NULL)) {
+        warn_report("vmapple: MBOOT_NVRAM_MODEL names %s, which could not be "
+                    "read: the append will have to wait for a store built by "
+                    "this boot after all", path);
+        return;
+    }
+    if (n < 0x1000 + 36 || n > sizeof nvram_rec) {
+        warn_report("vmapple: the file at %s is %zu bytes, which is not a "
+                    "nvram-proxy-data record: it has to be at least 36 bytes "
+                    "of header plus a 0x1000 byte store and at most %zu bytes",
+                    path, n, sizeof nvram_rec);
+        g_free(buf);
+        return;
+    }
+    memcpy(nvram_rec, buf, n);
+    nvram_rec_len = n;
+    g_free(buf);
+    warn_report("vmapple: the %zu byte nvram-proxy-data record was read from "
+                "%s: its name field reads \"%s\" and the length word after it "
+                "says 0x%08x, so a tree can be grown before this boot has "
+                "built a store of its own", n, path,
+                nvram_hex32_host(nvram_rec), ldl_le_p(nvram_rec + 32));
+}
+
 static void nvram_seed_model(const char *why)
 {
     VMAppleMachineState *vms = VMAPPLE_MACHINE(qdev_get_machine());
@@ -1773,6 +1840,7 @@ static void nvram_seed_model(const char *why)
         nspans = 1;
     }
 
+    nvram_model_load();
     if (nvram_rec_len >= 0x1000) {
         return;
     }
@@ -1813,6 +1881,7 @@ static void nvram_seed_model(const char *why)
                     memcpy(nvram_rec, hit, 36);
                     memcpy(nvram_rec + 36, whole, rlen);
                     nvram_rec_len = 36 + rlen;
+                    nvram_model_dump();
                     warn_report("vmapple: %s: the store model was taken from "
                                 "gpa 0x%" PRIx64 " before any tree is looked "
                                 "for: %zu bytes, the first 16 of the value "
@@ -1857,6 +1926,20 @@ void qemu_vmapple_nvram_arm(void)
     nvram_explained_window = 0;
     nvram_pending_tree = 0;
     nvram_seed_model("bootx crossed to the bridge");
+    /* With a record in hand, grow the tree now rather than on a later sweep.
+     * This is the whole point of carrying the record across boots: the copy
+     * the restore uploaded is in RAM at this moment, the kernel has not read
+     * it yet, and every previous append ran after that read. */
+    if (nvram_rec_len >= 0x1000) {
+        if (nvram_grow_other_spans(0, "bootx itself, before the kernel is "
+                                      "handed the copy the restore uploaded")) {
+            warn_report("vmapple: the tree the restore uploaded was grown at "
+                        "bootx, before the kernel read it");
+        } else {
+            warn_report("vmapple: bootx has a %zu byte record to give and no "
+                        "tree in the spans will take it", nvram_rec_len);
+        }
+    }
     warn_report("vmapple: bootx crossed the link to the bridge: the device-tree "
                 "copy the restore uploaded is about to be read, and the NVRAM "
                 "pass is looking for a store to build there now");
@@ -2215,6 +2298,7 @@ int vmapple_nvram_geometry(void)
                             memcpy(nvram_rec, hit, 36);
                             memcpy(nvram_rec + 36, whole, len & INT32_MAX);
                             nvram_rec_len = 36 + (len & INT32_MAX);
+                            nvram_model_dump();
                             /* The model exists now. If a tree asked for it in
                              * an earlier pass - runs 144 to 146 all printed the
                              * slack and the refusal, eight store hits later -
