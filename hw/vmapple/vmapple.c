@@ -923,9 +923,25 @@ typedef struct {
     uint64_t from, to;
 } VmappleSpan;
 
+/* The order is the one that decides things first. Runs 105 and 127 searched
+ * them the other way round and reached only the first: 32 MiB is sixteen 2 MiB
+ * windows at one window per half second of host time, so the firmware's copy
+ * is not reached until eight seconds into a sweep - run 127 printed the store
+ * it found there at that span's last window and never got to the second span
+ * at all. The uploaded ramdisk's own tree is the copy the kernel reads
+ * (/chosen measured at 0x8ec0ab28 in run 96, 0x8ec015c0 in run 127), so it is
+ * searched first, and the firmware's copy is still searched in the same sweep
+ * so its store can be stashed as the model and the two copies compared. */
 static const VmappleSpan vmapple_nvram_where[] = {
-    { 0x77000000, 0x79000000 },
     { 0x8eb00000, 0x8ef00000 },
+    { 0x77000000, 0x79000000 },
+};
+
+/* Which span a record was printed from, in words the log can be read with -
+ * a test on the index and the number of NCM spans used to agree by accident. */
+static const char *const vmapple_nvram_where_label[] = {
+    "the copy the restore uploaded, the one the kernel reads",
+    "the span the firmware's tree is built in",
 };
 
 static const char vmapple_nvram_store[][32] = {
@@ -973,6 +989,181 @@ static VmappleSpan nvram_boot_span;
 static uint8_t nvram_proxy[0x400];
 static size_t nvram_proxy_len;
 static bool nvram_armed;
+
+/* The whole record, not just its beginning: the 32-byte name field, the length
+ * word and the value, exactly as iBoot's own tree lays them out. MBOOT_NVRAM_V3
+ * =insert appends this to /chosen of the tree the kernel reads, which is the
+ * only way to give the kernel a store without destroying something it asked
+ * for: the rename that runs 128 to 132 did lost bootp-response, and in every
+ * one of those runs the ramdisk never brought up its NCM data interface (no
+ * NTB ever arrived, so no rename of ncm-self-configure fired), while run 126
+ * and 127, same build with the graft not reaching the uploaded tree, had the
+ * NCM driver moving NTBs within 185 ms of the bootx frame. Patch 0037 already
+ * showed that a write into that tree is not free: writing 0x21f21e into
+ * bootp-response there hung the guest before it reached the DFU stage.
+ *
+ * The record is 36 bytes plus the store, and iBoot's store is 0x80000 bytes,
+ * so the record is 524324 bytes. The copy the kernel reads is 54664 bytes at
+ * gpa 0x8ec00000 and is followed by 578951 bytes of zero, which is the slack
+ * iBoot's own tree grew into; 524324 of that slack is what the record needs. */
+static uint8_t nvram_rec[36 + 0x80000];
+static size_t nvram_rec_len;
+
+/* A device tree found by walking rather than by being told where it is.
+ *
+ * The grammar is run 115's, measured twice: a node is [u32 nprops][u32
+ * nchildren], then nprops records of [32-byte name][u32 length][value][pad to
+ * 4], then nchildren nodes. The length's high bit is set on some records - the
+ * payload's first one, regulatory-model-number, carries 0x80000011 - and the
+ * mask is what the tree itself steps by. A node's own name is one of its
+ * properties, not one its parent carries; scripts/adt-nodes.py got that wrong
+ * the first time and printed every sibling under the previous sibling's path.
+ *
+ * What is wanted is the /chosen node: its header, so the property count can be
+ * raised, and the offset just past its last property, which is where a new
+ * record goes. */
+struct nvram_tree {
+    size_t base;              /* offset in the window of the tree's first u32 */
+    size_t size;              /* bytes the walk consumed */
+    size_t node_hdr;          /* offset of the wanted node's header */
+    size_t node_props_end;    /* offset past the wanted node's last record */
+    uint32_t node_props;
+    bool node;
+    bool node_has_want;       /* the wanted record is already a property */
+};
+
+static bool nvram_walk_node(const uint8_t *ram, size_t max, size_t *o,
+                            const char *want_name, const char *want_record,
+                            struct nvram_tree *t)
+{
+    uint32_t nprops = ldl_le_p(ram + *o);
+    uint32_t nchildren = ldl_le_p(ram + *o + 4);
+    uint32_t i;
+    size_t hdr = *o;
+    size_t myname = 0;
+    bool mine = false;
+
+    if (hdr + 8 > max || nprops > 0x400 || nchildren > 0x400) {
+        return false;
+    }
+    *o += 8;
+    for (i = 0; i < nprops; i++) {
+        uint32_t len;
+
+        if (*o + 36 > max) {
+            return false;
+        }
+        len = ldl_le_p(ram + *o + 32) & INT32_MAX;
+        if (len > max || *o + 36 + (size_t)len > max) {
+            return false;
+        }
+        if (!myname && !memcmp(ram + *o, "name", 5)) {
+            myname = *o + 36;
+        }
+        if (mine && want_record &&
+            !memcmp(ram + *o, want_record, strlen(want_record))) {
+            t->node_has_want = true;
+        }
+        *o += 36 + ((len + 3) & ~3U);
+    }
+    if (myname && want_name && !strcmp((const char *)ram + myname, want_name)) {
+        t->node = true;
+        t->node_hdr = hdr;
+        t->node_props_end = *o;
+        t->node_props = nprops;
+        mine = true;
+    }
+    for (i = 0; i < nchildren; i++) {
+        if (!nvram_walk_node(ram, max, o, want_name, want_record, t)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Try every page boundary in the window as a tree's first u32. The first
+ * filter rejects almost everything: a root header's two counts are small, and
+ * the walk behind it has to make it all the way to a node named "chosen"
+ * without a length word ever falling outside the window. The tree the restore
+ * uploads begins at gpa 0x8ec00000, which is page aligned, so page steps lose
+ * nothing that the runs have shown. */
+static bool nvram_find_tree(const uint8_t *ram, size_t len, const char *node,
+                            const char *record, struct nvram_tree *t)
+{
+    size_t a;
+
+    for (a = 0; a + 8 <= len; a += 0x1000) {
+        struct nvram_tree probe = { .base = a };
+        size_t o = a;
+
+        if (ldl_le_p(ram + a) > 0x400 || ldl_le_p(ram + a + 4) > 0x400) {
+            continue;
+        }
+        if (!nvram_walk_node(ram, len, &o, node, record, &probe)) {
+            continue;
+        }
+        probe.size = o - a;
+        if (probe.size < 0x1000 || !probe.node) {
+            continue;
+        }
+        *t = probe;
+        return true;
+    }
+    return false;
+}
+
+/* Append the modelled record to /chosen of a tree in this window, if the tree
+ * has no such property yet and the slack after the tree can hold it. */
+static bool nvram_grow_tree(uint8_t *ram, size_t len, const char *node,
+                            const char *record, uint64_t from)
+{
+    struct nvram_tree t;
+    size_t slack = 0;
+    static bool reported;
+
+    if (!nvram_rec_len) {
+        return false;
+    }
+    if (!nvram_find_tree(ram, len, node, record, &t)) {
+        return false;
+    }
+    if (t.node_has_want) {
+        if (!reported) {
+            warn_report("vmapple: gpa 0x%" PRIx64 "/%s already has %s: %zu "
+                        "bytes, so there is nothing to insert",
+                        from + t.base, node, record, nvram_rec_len);
+            reported = true;
+        }
+        return false;
+    }
+    while (t.base + t.size + slack < len &&
+           !ram[t.base + t.size + slack]) {
+        slack++;
+    }
+    if (slack < nvram_rec_len) {
+        if (!reported) {
+            warn_report("vmapple: gpa 0x%" PRIx64 ": the tree is %zu bytes and "
+                        "%zu of slack follow it, which is less than the %zu "
+                        "byte record this boot has to insert",
+                        from + t.base, t.size, slack, nvram_rec_len);
+            reported = true;
+        }
+        return false;
+    }
+    memmove(ram + t.node_props_end + nvram_rec_len, ram + t.node_props_end,
+            t.size - (t.node_props_end - t.base));
+    memcpy(ram + t.node_props_end, nvram_rec, nvram_rec_len);
+    stl_le_p(ram + t.node_hdr, t.node_props + 1);
+    warn_report("vmapple: gpa 0x%" PRIx64 ": inserted the %zu byte %s record "
+                "that iBoot's own /%s carries into /%s of the tree at that "
+                "address - %u properties are %u now, the tree is %zu bytes in "
+                "a buffer with %zu bytes of slack, and nothing that was "
+                "already there was overwritten",
+                from + t.base, nvram_rec_len, record, node, node,
+                t.node_props, t.node_props + 1, t.size + nvram_rec_len, slack);
+    return true;
+}
+
 
 /* The moment worth waiting for is not a time, it is a command: the restore's
  * bootx. Until the guest is told to boot the ramdisk, whatever sits at the
@@ -1149,6 +1340,19 @@ int vmapple_nvram_geometry(void)
                      (g_str_equal(getenv("MBOOT_NVRAM_ONCE") ?: "", "1") ?
                       G_MAXINT64 : 5000000) : 500000;
 
+        /* After the bootx frame the tree the kernel will read is already in
+         * memory - iBoot has to have it ready before it jumps - and XNU reads
+         * it within milliseconds of that jump, so half a second per window is
+         * far too slow: run 132's graft landed a whole sweep later, at
+         * 07:20:50, with the kernel's own NVRAM probe long past. The span that
+         * holds that tree is 4 MiB, two windows, so with no gap at all an
+         * append lands about 2 ms after the frame that armed it. */
+        if (nvram_armed) {
+            static int armed_ticks;
+
+            gap = ++armed_ticks < 200 ? 0 : 500000;
+        }
+
         if (nvram_last_us && now_us - nvram_last_us < gap) {
             return 0;
         }
@@ -1206,9 +1410,7 @@ int vmapple_nvram_geometry(void)
                             " byte%s and says 0x%" PRIx32 "%s",
                             from + (hit - ram),
                             all ? "anywhere in guest memory" :
-                            (i == G_N_ELEMENTS(vmapple_ncm_where) - 1 ?
-                             "the span the running kernel's copy was seen in" :
-                             "the span the firmware's tree is built in"),
+                            vmapple_nvram_where_label[i],
                             *name, len & INT32_MAX,
                             (len & INT32_MAX) == 1 ? "" : "s", val,
                             len & (uint32_t)0x80000000 ? ", top bit set" : "");
@@ -1290,6 +1492,26 @@ int vmapple_nvram_geometry(void)
                     nvram_proxy_len = MIN(nvram_proxy_len,
                                           (size_t) ((to - from) - value));
                     memcpy(nvram_proxy, ram + value, nvram_proxy_len);
+                    /* And the whole record, when it is one that could be
+                     * appended: name field, length word and value, byte for
+                     * byte as the firmware wrote them. That is what
+                     * MBOOT_NVRAM_V3=insert appends to the tree the kernel
+                     * reads. The value is fetched by guest physical address
+                     * rather than out of this window, because iBoot's own
+                     * record does not fit inside a window: it sits at
+                     * 0x775e97fc and its 0x80000 bytes run to 0x77669820,
+                     * across the window edge at 0x77600000, so a
+                     * window-bounded copy stashes nothing at all. */
+                    if ((len & INT32_MAX) <= sizeof nvram_rec - 36) {
+                        uint8_t *whole = vmapple_ram(vms, from + value,
+                                                     len & INT32_MAX);
+
+                        if (whole) {
+                            memcpy(nvram_rec, hit, 36);
+                            memcpy(nvram_rec + 36, whole, len & INT32_MAX);
+                            nvram_rec_len = 36 + (len & INT32_MAX);
+                        }
+                    }
                 }
 
                 for (k = 0; k < 24 && value + k < to - from; k++) {
@@ -1422,9 +1644,7 @@ int vmapple_nvram_geometry(void)
                             " byte%s at 0x%" PRIx64 ", starting %s - the store "
                             "itself, not its geometry", from + at - sizeof *name,
                             all ? "anywhere in guest memory" :
-                            (i == G_N_ELEMENTS(vmapple_ncm_where) - 1 ?
-                             "the span the running kernel's copy was seen in" :
-                             "the span the firmware's tree is built in"),
+                            vmapple_nvram_where_label[i],
                             *name, len & INT32_MAX,
                             (len & INT32_MAX) == 1 ? "" : "s",
                             from + at + 4, len & INT32_MAX ? header : "(empty)");
@@ -1486,10 +1706,33 @@ int vmapple_nvram_geometry(void)
                  * boot-manifest-hash are read by the restore, osenvironment by
                  * the installer - so the choice is a knob, and a list: the
                  * first name the copy actually has is used. */
+                /* MBOOT_NVRAM_V3=insert: hand the kernel's copy of the tree
+                 * the store record iBoot's own copy already has, by appending
+                 * it to /chosen. See nvram_rec's comment for why the rename
+                 * this replaces killed the ramdisk's NCM bring-up in runs 128
+                 * to 132, and nvram_grow_tree for the walk that makes the
+                 * append possible. Nothing here is modelled from the read: the
+                 * record's bytes are the firmware's, its length is the
+                 * firmware's, and its adler is the firmware's - the only part
+                 * of iBoot's store header whose meaning is measured rather
+                 * than assumed is the adler32 at +0x10, which run 127 showed
+                 * equals adler32(store[0x14:0x80000]) over the store it sits
+                 * in. Every guess this run does not have to make is a guess
+                 * the next run can be asked about instead. */
+                if (nvram_armed &&
+                    g_str_equal(getenv("MBOOT_NVRAM_V3") ?: "", "insert")) {
+                    if (nvram_grow_tree(ram, to - from, "chosen",
+                                        "nvram-proxy-data", from)) {
+                        nvram_armed = false;
+                        nvram_wrote_once = true;
+                    }
+                }
+
                 {
                     const char *give = getenv("MBOOT_NVRAM_V3");
 
-                    if (nvram_armed && give && *give) {
+                    if (nvram_armed && give && *give &&
+                        !g_str_equal(give, "insert")) {
                         static const char geom32[32] = "nvram-bank-size";
                         static const char store32[32] = "nvram-proxy-data";
                         /* The header of iBoot's own store, measured at gpa
@@ -1566,9 +1809,62 @@ int vmapple_nvram_geometry(void)
                             memcpy(ght, store32, sizeof store32);
                             memset(val, 0, plen);
                             memcpy(val, src, MIN(plen, src_len));
-                            stl_le_p(val + 0x10,
-                                     const_le32(vmapple_adler32(val + 0x14,
-                                                                plen - 0x14)));
+                            /* Then the two words the kernel's own probe
+                             * compares, whichever format the firmware wrote.
+                             * The check at 0xfffffe00083bf3a0 wants the first
+                             * word to read 0x4e565633 - "3VVN" in memory -
+                             * and the byte at +0x0e to be 1. A version-2
+                             * store (run 127's own: 5a 82 02 00, a checksum
+                             * then version 2, then "nvram\0") carries
+                             * neither, and a store built from it would be
+                             * rejected before anything else in it is looked
+                             * at. Run 115's dump showed the 3VVN shape
+                             * because patch 0038 had written that header; the
+                             * two fields here are the ones measured there.
+                             * MBOOT_NVRAM_V3_V2=1 leaves the firmware's words
+                             * alone, for the reading that this kernel takes
+                             * version 2 stores as they come. */
+                            if (!g_str_equal(getenv("MBOOT_NVRAM_V3_V2") ?: "",
+                                             "1")) {
+                                stl_le_p(val, 0x4e565633);
+                                stl_le_p(val + 0x0c, 0x00010000);
+                            }
+                            /* The size. This is the field that killed runs
+                             * 128 and 129: the copied header keeps the
+                             * firmware's version-2 name field at +0x04, which
+                             * reads 0x6172766e - "nvrn" - as a length, and
+                             * the kernelcache's probe compares that word
+                             * against the property's own length and then, on
+                             * a store it believes is 1.6 GB, moves memory
+                             * around. The ramdisk died before its USB driver
+                             * enumerated in both runs (no NCM rename fired,
+                             * and the guest came back on the bus as
+                             * 05ac:1227, recovery mode), which is the shape
+                             * of an early kernel death rather than a
+                             * network failure. MBOOT_NVRAM_V3_SIZE=keep leaves
+                             * the firmware's word there for a run that wants
+                             * the claim tested that +0x04 is not a size. */
+                            if (!g_str_equal(getenv("MBOOT_NVRAM_V3_SIZE") ?: "",
+                                             "keep")) {
+                                stl_le_p(val + 0x04, const_le32((uint32_t) plen));
+                            }
+                            /* The adler is taken over [0x14, property
+                             * length): run 127 measured that rule against the
+                             * firmware's own untouched store, where
+                             * adler32(store[0x14:0x80000]) equalled the word
+                             * at +0x10. It has to be recomputed here not
+                             * because the magic and version above sit inside
+                             * that range - they do not, they are below it -
+                             * but because the length being described has
+                             * changed from the firmware's 0x80000 to this
+                             * property's own. MBOOT_NVRAM_ADLER=0 keeps the
+                             * copied value instead. */
+                            if (!g_str_equal(getenv("MBOOT_NVRAM_ADLER") ?: "",
+                                             "0")) {
+                                stl_le_p(val + 0x10,
+                                         const_le32(vmapple_adler32(
+                                             val + 0x14, plen - 0x14)));
+                            }
                             if (!g_str_equal(getenv("MBOOT_NVRAM_V3_GEOM") ?:
                                              "", "keep")) {
                                 static const char *geomname[3] = {
@@ -1597,7 +1893,24 @@ int vmapple_nvram_geometry(void)
                                     }
                                 }
                             }
-                            nvram_wrote_once = true;
+                            /* Not nvram_wrote_once on its own: the sweep has
+                             * to keep running so that the verification shows
+                             * up in the same log - the next pass reporting the
+                             * store this one now has, and the geometry lines
+                             * saying 0x12c / 0x1 / 0x0 - and so that a third
+                             * copy of the tree, if one appears, gets the same
+                             * treatment. A tree already grafted cannot be
+                             * grafted again, because this block's own gate
+                             * forbids a window with a store in it. Run 127 put
+                             * MBOOT_NVRAM_ONCE=1 on the command line and the
+                             * sweep stopped after the firmware's span and
+                             * before the span the uploaded tree sits in; runs
+                             * 109 to 114 and 126 ran the sweep throughout and
+                             * all of them reached the bus. */
+                            if (g_str_equal(getenv("MBOOT_NVRAM_ONCE") ?: "",
+                                            "1")) {
+                                nvram_wrote_once = true;
+                            }
                             warn_report("vmapple: gpa 0x%" PRIx64 " %s is now "
                                         "a %" PRIu32 " byte nvram-proxy-data "
                                         "store, modelled byte for byte on the "
@@ -1768,6 +2081,16 @@ static void vmapple_handoff_poll(void *opaque)
          * when a sweep starts (three per boot, then it stops being called) and
          * when the boot is done with. */
         if (kernel_seen) {
+            vmapple_nvram_geometry();
+        } else {
+            /* The gate used to be "some vCPU is executing at a kernel virtual
+             * address", which says XNU is up. That is the wrong moment for
+             * what this pass now does: iBoot's own tree, where the model for a
+             * store is taken from, exists from early in the boot, and the copy
+             * the restore uploaded exists from the moment the upload lands.
+             * Both are earlier than any kernel address, and a graft that waits
+             * for one happens after the kernel has read the tree - which is
+             * what the gap change above is for. */
             vmapple_nvram_geometry();
         }
         /* Still in iBoot, or in XNU with x0 somewhere else */
