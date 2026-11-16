@@ -999,18 +999,35 @@ int vmapple_nvram_geometry(void)
      * tree that actually gets read is the one that never gets looked at. At one
      * window per 40 ticks the cost is under five percent of the loop and a copy
      * that appears at any point is patched within a quarter of a minute. */
-    static unsigned ticks;
+    /* Throttled on host time rather than on poll ticks: run 108 counted 760
+     * sweeps in its first two minutes, which says the tick-based gate was not
+     * gating (the function is not called once per tick the way the comment
+     * assumed) and the guest was being searched continuously again. Half a
+     * second between windows is a hard ceiling however often we are called: two
+     * windows a second at ~36 ms each is well under a tenth of the loop, and a
+     * whole sweep takes eight and a half seconds, which is fine for patching a
+     * tree copy that appears late. */
+    static gint64 last_us;
 
-    ticks++;
-    if (!cur.running) {
-        if (sweeps && ticks % 40) {
+    /* One window per half second of host time, unconditionally: the first sweep
+     * included, because 17 windows back to back is still two thirds of a second
+     * with the main loop held, and the tree the kernel reads is not read until
+     * tens of seconds after this point anyway. */
+    {
+        gint64 now_us = g_get_monotonic_time();
+
+        if (last_us && now_us - last_us < 500000) {
             return 0;
         }
+        last_us = now_us;
+    }
+
+    if (!cur.running) {
         sweeps++;
         cur.running = true;
         cur.span = 0;
         cur.off = 0;
-        if (sweeps == 1 || sweeps % 40 == 0) {
+        if (sweeps == 1 || sweeps % 200 == 0) {
             warn_report("vmapple: NVRAM sweep %d: searching %s in %u MiB "
                         "windows, one per poll tick to start with and then one "
                         "per 40 ticks forever after, because holding the main "
@@ -1214,11 +1231,16 @@ int vmapple_nvram_geometry(void)
      * which has it, have not had the guest come back onto the bus at all. That
      * is not proof, so the cost is measured rather than guessed, and
      * MBOOT_NVRAM_SKIP=1 makes the pass a no-op for a control run. */
-    if (seen || !cur.running) {
-        warn_report("vmapple: the NVRAM pass looked at %u record%s in this "
-                    "window and held the main loop for %" PRId64 " ms", seen,
-                    seen == 1 ? "" : "s",
-                    (g_get_monotonic_time() - t0) / 1000);
+    {
+        static unsigned reports;
+
+        if ((seen || !cur.running) && reports < 40) {
+            reports++;
+            warn_report("vmapple: the NVRAM pass looked at %u record%s in this "
+                        "window and held the main loop for %" PRId64 " ms",
+                        seen, seen == 1 ? "" : "s",
+                        (g_get_monotonic_time() - t0) / 1000);
+        }
     }
     if (!seen && !cur.running) {
         warn_report("vmapple: no padded NVRAM property record in the spans a "
