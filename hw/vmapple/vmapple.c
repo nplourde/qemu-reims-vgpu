@@ -979,6 +979,35 @@ int vmapple_nvram_geometry(void)
                                 *name, val, (unsigned)strtoul(bank, NULL, 0));
                     val = (uint32_t)strtoul(bank, NULL, 0);
                 }
+                /* MBOOT_NVRAM_RAW=1 calls this property nvram-raw.
+                 * The factory asks /chosen three questions, in this order:
+                 * the geometry probe, IORegistryEntryFromPath(gIOADTPlane,
+                 * "/chosen"), then getLength() on a property named
+                 * "nvram-raw" - and the sentence it prints when that comes back
+                 * empty is "NVRAM size is 0 bytes, possibly due to bad config
+                 * with iBoot + xnu mismatch". This guest has no nvram-raw
+                 * anywhere in 4 GiB; it has a nvram-proxy-data of exactly the
+                 * size such a store would be. The name field is 32 bytes and
+                 * the new name is shorter, so the rename is an in-place write
+                 * of that field and nothing else moves: same length, same
+                 * value, same tree. Two handler flavours exist in the kernel -
+                 * one for a raw store and IONVRAMV3Handler for a proxy - so
+                 * either this is what iBoot hands a real device, or it breaks
+                 * the proxy path that the store arrived through in the first
+                 * place. Both answers are worth one boot. */
+                if (g_str_equal(getenv("MBOOT_NVRAM_RAW") ?: "", "1") &&
+                    g_str_equal(*name, "nvram-proxy-data")) {
+                    static const char raw[] = "nvram-raw";
+                    memset((void *)hit, 0, sizeof *name);
+                    memcpy((void *)hit, raw, sizeof raw);
+                    warn_report("vmapple: gpa 0x%" PRIx64 " renamed to "
+                                "nvram-raw, still %" PRId32 " bytes at 0x%"
+                                PRIx64 ": the factory's third question is "
+                                "answered, and if this was the proxy's name to "
+                                "keep, the store loses the path it came in by",
+                                from + (hit - ram), len & INT32_MAX,
+                                from + at + 4);
+                }
                 if (fix && (len & INT32_MAX) == 4 && val == 0 &&
                     vmapple_nvram_geom[j].want) {
                     stl_le_p(ram + at + 4,
