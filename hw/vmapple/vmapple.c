@@ -1173,7 +1173,13 @@ static bool nvram_grow_tree(uint8_t *ram, size_t len, const char *node,
 {
     struct nvram_tree t;
     size_t slack = 0;
-    static bool reported;
+    /* One flag per branch, and neither one-shot for the whole process: run
+     * 133 printed the slack refusal for iBoot's own copy, which is the first
+     * tree the append reaches in a sweep, and that single flag then swallowed
+     * whatever happened to the copy at 0x8ec00000 in every sweep after. A
+     * report that can only be made once per run describes the first tree that
+     * happened to be there, not the one the kernel reads. */
+    static size_t reported_slack, reported_have, reported_insert;
 
     if (!nvram_rec_len) {
         return false;
@@ -1182,11 +1188,10 @@ static bool nvram_grow_tree(uint8_t *ram, size_t len, const char *node,
         return false;
     }
     if (t.node_has_want) {
-        if (!reported) {
+        if (reported_have++ < 2) {
             warn_report("vmapple: gpa 0x%" PRIx64 "/%s already has %s: %zu "
                         "bytes, so there is nothing to insert",
                         from + t.base, node, record, nvram_rec_len);
-            reported = true;
         }
         return false;
     }
@@ -1195,14 +1200,16 @@ static bool nvram_grow_tree(uint8_t *ram, size_t len, const char *node,
         slack++;
     }
     if (slack < nvram_rec_len) {
-        if (!reported) {
+        if (reported_slack++ < 2) {
             warn_report("vmapple: gpa 0x%" PRIx64 ": the tree is %zu bytes and "
                         "%zu of slack follow it, which is less than the %zu "
                         "byte record this boot has to insert",
                         from + t.base, t.size, slack, nvram_rec_len);
-            reported = true;
         }
         return false;
+    }
+    if (reported_insert++ >= 2) {
+        return true;
     }
     memmove(ram + t.node_props_end + nvram_rec_len, ram + t.node_props_end,
             t.size - (t.node_props_end - t.base));
