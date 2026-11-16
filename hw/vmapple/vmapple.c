@@ -906,6 +906,24 @@ static const char vmapple_nvram_store[][32] = {
     "nvram-proxy-data",
 };
 
+/* adler32, as zlib computes it: two 16-bit running sums mod 65521, the high
+ * half being the sum of the low one. The NVRAM store header keeps one over the
+ * bank that follows it - measured against the guest's own store, adler32 of
+ * store[0x14:0x80000] is exactly the word at +0x10, 0x084e0e03 - so any edit to
+ * that header has to recompute it, or the kernel's first log line about NVRAM
+ * is "header adler %#08X != calculated_adler %#08X". */
+static uint32_t vmapple_adler32(const uint8_t *p, size_t n)
+{
+    uint32_t a = 1, b = 0;
+    size_t i;
+
+    for (i = 0; i < n; i++) {
+        a = (a + p[i]) % 65521;
+        b = (b + a) % 65521;
+    }
+    return (b << 16) | a;
+}
+
 int vmapple_nvram_geometry(void)
 {
     VMAppleMachineState *vms = VMAPPLE_MACHINE(qdev_get_machine());
@@ -995,6 +1013,38 @@ int vmapple_nvram_geometry(void)
                  * either this is what iBoot hands a real device, or it breaks
                  * the proxy path that the store arrived through in the first
                  * place. Both answers are worth one boot. */
+                /* MBOOT_NVRAM_VERSION=<n> rewrites the header word at +0x14
+                 * and recomputes the adler over the rest of the bank. Why that
+                 * word: the handler branches on a version, takes the failure
+                 * exit (0xe00002bc, "Unknown") unless it is 2, and the only
+                 * small non-zero number in the whole 512 KiB store is the 1 at
+                 * +0x14, two bytes past the adler that covers everything from
+                 * there on. Either that 1 is the store's version and this
+                 * kernel wants 2, or it counts something - and then this
+                 * changes a count, which is also information. */
+                {
+                    const char *ver = getenv("MBOOT_NVRAM_VERSION");
+
+                    if (ver && g_str_equal(*name, "nvram-proxy-data") &&
+                        (len & INT32_MAX) >= 0x20) {
+                        uint8_t *store = ram + at + 4;
+                        size_t size = len & INT32_MAX;
+                        uint32_t oword = ldl_le_p(store + 0x14);
+                        uint32_t oadl = ldl_le_p(store + 0x10);
+                        uint32_t nver = (uint32_t)strtoul(ver, NULL, 0);
+
+                        stl_le_p(store + 0x14, const_le32(nver));
+                        stl_le_p(store + 0x10,
+                                 const_le32(vmapple_adler32(store + 0x14,
+                                                            size - 0x14)));
+                        warn_report("vmapple: gpa 0x%" PRIx64 " store header "
+                                    "word at +0x14 said 0x%x and now says 0x%x; "
+                                    "adler 0x%08x -> 0x%08x over the %zu bytes "
+                                    "that follow it", from + (hit - ram),
+                                    oword, nver, oadl,
+                                    ldl_le_p(store + 0x10), size - 0x14);
+                    }
+                }
                 if (g_str_equal(getenv("MBOOT_NVRAM_RAW") ?: "", "1") &&
                     g_str_equal(*name, "nvram-proxy-data")) {
                     static const char raw[] = "nvram-raw";
