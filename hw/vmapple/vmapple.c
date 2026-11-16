@@ -1013,6 +1013,37 @@ int vmapple_nvram_geometry(void)
                  * either this is what iBoot hands a real device, or it breaks
                  * the proxy path that the store arrived through in the first
                  * place. Both answers are worth one boot. */
+                if (fix && (len & INT32_MAX) == 4 && val == 0 &&
+                    vmapple_nvram_geom[j].want) {
+                    stl_le_p(ram + at + 4,
+                             const_le32(vmapple_nvram_geom[j].want));
+                    warn_report("vmapple: gpa 0x%" PRIx64 " %s now says 0x%x: "
+                                "if this is the copy the kernel reads, its "
+                                "NVRAM probe has a geometry to build a store "
+                                "from", from + (hit - ram), *name,
+                                vmapple_nvram_geom[j].want);
+                }
+            }
+        }
+        for (j = 0; j < G_N_ELEMENTS(vmapple_nvram_store); j++) {
+            const char (*name)[sizeof vmapple_nvram_store[j]] =
+                &vmapple_nvram_store[j];
+            char header[96] = "";
+
+            off = 0;
+            while ((hit = memmem(ram + off, (to - from) - off, *name,
+                                 sizeof *name)) != NULL) {
+                uint64_t at = (hit - ram) + sizeof *name;
+                uint32_t len = ldl_le_p(ram + at);
+                uint64_t value = at + 4 + MIN(len & INT32_MAX, 24U);
+                int k;
+
+                for (k = 0; k < 24 && value + k < to - from; k++) {
+                    g_snprintf(header + strlen(header),
+                               sizeof header - strlen(header),
+                               "%s%02" PRIx8, k ? " " : "", ram[value + k]);
+                }
+                off = at;
                 /* MBOOT_NVRAM_VERSION=<n> rewrites the header word at +0x14
                  * and recomputes the adler over the rest of the bank. Why that
                  * word: the handler branches on a version, takes the failure
@@ -1058,37 +1089,6 @@ int vmapple_nvram_geometry(void)
                                 from + (hit - ram), len & INT32_MAX,
                                 from + at + 4);
                 }
-                if (fix && (len & INT32_MAX) == 4 && val == 0 &&
-                    vmapple_nvram_geom[j].want) {
-                    stl_le_p(ram + at + 4,
-                             const_le32(vmapple_nvram_geom[j].want));
-                    warn_report("vmapple: gpa 0x%" PRIx64 " %s now says 0x%x: "
-                                "if this is the copy the kernel reads, its "
-                                "NVRAM probe has a geometry to build a store "
-                                "from", from + (hit - ram), *name,
-                                vmapple_nvram_geom[j].want);
-                }
-            }
-        }
-        for (j = 0; j < G_N_ELEMENTS(vmapple_nvram_store); j++) {
-            const char (*name)[sizeof vmapple_nvram_store[j]] =
-                &vmapple_nvram_store[j];
-            char header[96] = "";
-
-            off = 0;
-            while ((hit = memmem(ram + off, (to - from) - off, *name,
-                                 sizeof *name)) != NULL) {
-                uint64_t at = (hit - ram) + sizeof *name;
-                uint32_t len = ldl_le_p(ram + at);
-                uint64_t value = at + 4 + MIN(len & INT32_MAX, 24U);
-                int k;
-
-                for (k = 0; k < 24 && value + k < to - from; k++) {
-                    g_snprintf(header + strlen(header),
-                               sizeof header - strlen(header),
-                               "%s%02" PRIx8, k ? " " : "", ram[value + k]);
-                }
-                off = at;
                 warn_report("vmapple: gpa 0x%" PRIx64 " (%s): %s is %" PRId32
                             " byte%s at 0x%" PRIx64 ", starting %s - the store "
                             "itself, not its geometry", from + (hit - ram),
