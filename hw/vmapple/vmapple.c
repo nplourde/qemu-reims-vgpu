@@ -1930,7 +1930,8 @@ void qemu_vmapple_nvram_arm(void)
      * This is the whole point of carrying the record across boots: the copy
      * the restore uploaded is in RAM at this moment, the kernel has not read
      * it yet, and every previous append ran after that read. */
-    if (nvram_rec_len >= 0x1000) {
+    if (nvram_rec_len >= 0x1000 &&
+        g_strcmp0(getenv("MBOOT_NVRAM_AT_ARM"), "0") != 0) {
         if (nvram_grow_other_spans(0, "bootx itself, before the kernel is "
                                       "handed the copy the restore uploaded")) {
             warn_report("vmapple: the tree the restore uploaded was grown at "
