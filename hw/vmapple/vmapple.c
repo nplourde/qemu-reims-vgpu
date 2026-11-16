@@ -915,9 +915,14 @@ static const struct {
  * to run) and near 0x8ec00000 (the kernel's own copy, which does not).
  * MBOOT_NVRAM_ALL=1 still means the whole of guest RAM, for the question of
  * whether a third copy exists anywhere. */
-static const struct {
+/* A memory range the sweep searches. Named, because the same shape is needed
+ * by the override below and by the caller, and two anonymous structs are not
+ * the same type. */
+typedef struct {
     uint64_t from, to;
-} vmapple_nvram_where[] = {
+} VmappleSpan;
+
+static const VmappleSpan vmapple_nvram_where[] = {
     { 0x77000000, 0x79000000 },
     { 0x8eb00000, 0x8ef00000 },
 };
@@ -945,6 +950,42 @@ static uint32_t vmapple_adler32(const uint8_t *p, size_t n)
     return (b << 16) | a;
 }
 
+/* MBOOT_NVRAM_WHERE="from:to[,from:to]" replaces the spans the sweep searches.
+ * Why this exists: the firmware's tree copy moves from run to run, and in run
+ * 114 the copy was inside NEITHER configured span - the sweep announced itself
+ * and found nothing, which from outside is indistinguishable from a copy that
+ * does not exist. The address comes from measuring, not guessing: a live dump
+ * (scripts/guest-ram.py) scanned offline (scripts/nvram-records.py) says where
+ * the records are this run, and this knob applies it without a rebuild. Run 115
+ * measured two sets, at 0x775e8xxx and 0x8ec00xxx - and the second one has the
+ * geometry properties but no store property at all. */
+static const VmappleSpan *vmapple_nvram_spans(unsigned *n)
+{
+    static VmappleSpan over[4];
+    static unsigned nover, tried;
+    const char *w = getenv("MBOOT_NVRAM_WHERE");
+
+    if (w && *w && !tried) {
+        gchar **parts = g_strsplit(w, ",", -1);
+        gchar **it;
+
+        tried = 1;
+        for (it = parts; *it && nover < 4; it++) {
+            gchar *colon = strchr(*it, ':');
+
+            if (!colon) {
+                continue;
+            }
+            over[nover].from = g_ascii_strtoull(*it, NULL, 0);
+            over[nover].to = g_ascii_strtoull(colon + 1, NULL, 0);
+            nover++;
+        }
+        g_strfreev(parts);
+    }
+    *n = nover ? nover : G_N_ELEMENTS(vmapple_nvram_where);
+    return nover ? over : vmapple_nvram_where;
+}
+
 int vmapple_nvram_geometry(void)
 {
     VMAppleMachineState *vms = VMAPPLE_MACHINE(qdev_get_machine());
@@ -958,6 +999,7 @@ int vmapple_nvram_geometry(void)
         return 0;
     }
     int seen = 0, i, j;
+    static bool wrote_once;   /* a MBOOT_NVRAM_W pass that actually wrote */
 
     /* Searching all of guest memory costs 30 s or more with the main loop
      * held, which is long enough for a guest driver to time out (run 60), so
@@ -983,14 +1025,17 @@ int vmapple_nvram_geometry(void)
         bool running;
     } cur;
     static unsigned sweeps;
-    const unsigned nspans = all ? 1 : G_N_ELEMENTS(vmapple_nvram_where);
-    const uint64_t span_end[] = {
-        all ? vms->memmap[VMAPPLE_MEM].base + MACHINE(vms)->ram_size :
-              vmapple_nvram_where[0].to,
-        all ? vms->memmap[VMAPPLE_MEM].base + MACHINE(vms)->ram_size :
-              vmapple_nvram_where[1].to,
-    };
+    unsigned nwhere;
+    const VmappleSpan *where = vmapple_nvram_spans(&nwhere);
+    const unsigned nspans = all ? 1 : nwhere;
+    const uint64_t memend =
+        vms->memmap[VMAPPLE_MEM].base + MACHINE(vms)->ram_size;
+    uint64_t span_end[4];
     const uint64_t WINDOW = 2u << 20;
+
+    for (i = 0; i < (int)nspans; i++) {
+        span_end[i] = all ? memend : where[i].to;
+    }
 
     /* The first sweep runs at one window per tick. Afterwards the cursor keeps
      * wrapping forever, but slowly - one window every 40 ticks - because the
@@ -1015,8 +1060,20 @@ int vmapple_nvram_geometry(void)
      * tens of seconds after this point anyway. */
     {
         gint64 now_us = g_get_monotonic_time();
+        /* Once the store has been found and edited there is nothing left to
+         * do except catch a copy that appears later (the ramdisk gets one of
+         * its own, and the restore uploads a personalized tree), so the pass
+         * slows to one window every five seconds. MBOOT_NVRAM_ONCE=1 stops it
+         * outright. The reason this matters is measured: the pass holds the
+         * main loop, the main loop is where the guest's USB model runs, and
+         * runs 115 and 116 are the first two that never got the ramdisk onto
+         * the bus after bootx while the pass was running - where runs 109 to
+         * 114, same knobs, did. */
+        gint64 gap = wrote_once ?
+                     (g_str_equal(getenv("MBOOT_NVRAM_ONCE") ?: "", "1") ?
+                      G_MAXINT64 : 5000000) : 500000;
 
-        if (last_us && now_us - last_us < 500000) {
+        if (last_us && now_us - last_us < gap) {
             return 0;
         }
         last_us = now_us;
@@ -1040,8 +1097,7 @@ int vmapple_nvram_geometry(void)
     }
 
     for (i = cur.span; i < nspans; i++) {
-        uint64_t from = all ? vms->memmap[VMAPPLE_MEM].base :
-                              vmapple_nvram_where[i].from;
+        uint64_t from = all ? vms->memmap[VMAPPLE_MEM].base : where[i].from;
         uint64_t to;
 
         from += cur.off;
@@ -1140,7 +1196,12 @@ int vmapple_nvram_geometry(void)
                                  sizeof *name)) != NULL) {
                 uint64_t at = (hit - ram) + sizeof *name;
                 uint32_t len = ldl_le_p(ram + at);
-                uint64_t value = at + 4 + MIN(len & INT32_MAX, 24U);
+                /* The value begins right after the length. The first cut of
+                 * this report added MIN(len,24) to that, so every line it
+                 * printed described the store from +0x18 on and the header -
+                 * the magic, the size, the adler - never appeared in the log
+                 * even after a write that was known to have landed. */
+                uint64_t value = at + 4;
                 int k;
 
                 for (k = 0; k < 24 && value + k < to - from; k++) {
@@ -1179,6 +1240,70 @@ int vmapple_nvram_geometry(void)
                                     "that follow it", from + (hit - ram),
                                     oword, nver, oadl,
                                     ldl_le_p(store + 0x10), size - 0x14);
+                    }
+                }
+                /* MBOOT_NVRAM_W="off:value[,off:value]" writes u32 words into
+                 * the store, at offsets measured from the start of its value,
+                 * and recomputes the header adler over everything from +0x14 on.
+                 * This exists because the code after the factory compares a word
+                 * of the handler it just built against an expected size
+                 * (`ldr w8, [x24, #8]; cmp w8, w22; b.ne` into the block that
+                 * logs "NVRAM size is 0 bytes"), and the store the guest carries
+                 * has a map header whose magic and name are there but whose size
+                 * words after the name are all zero. Which of those words is the
+                 * size is not knowable from the bytes - there are 47 non-zero
+                 * bytes in 512 KiB - so the offsets get supplied, and the answer
+                 * comes from whether the checkpoint stops failing. */
+                {
+                    const char *w = getenv("MBOOT_NVRAM_W");
+
+                    if (w && (g_str_equal(*name, "nvram-proxy-data") ||
+                              g_str_equal(*name, "nvram-raw")) &&
+                        (len & INT32_MAX) >= 0x40) {
+                        uint8_t *store = ram + at + 4;
+                        size_t size = len & INT32_MAX;
+                        guint32 oadl = ldl_le_p(store + 0x10);
+                        gchar **parts = g_strsplit(w, ",", -1);
+                        gchar **it;
+
+                        for (it = parts; it && *it; it++) {
+                            gchar *colon = strchr(*it, ':');
+                            guint64 o, v;
+
+                            if (!colon) {
+                                continue;
+                            }
+                            o = g_ascii_strtoull(*it, NULL, 0);
+                            v = g_ascii_strtoull(colon + 1, NULL, 0);
+                            if (o + 4 > size) {
+                                continue;
+                            }
+                            warn_report("vmapple: gpa 0x%" PRIx64 " store +0x%"
+                                        G_GINT64_MODIFIER "x said 0x%08x, now "
+                                        "0x%08x", from + (hit - ram), o,
+                                        ldl_le_p(store + o), (guint32) v);
+                            stl_le_p(store + o, const_le32((uint32_t) v));
+                            wrote_once = true;
+                        }
+                        g_strfreev(parts);
+                        /* MBOOT_NVRAM_ADLER=0 leaves the header alone. The
+                         * reason to want that: the V3 header this kernel
+                         * checks (0xfffffe00083bf3a0 compares the first word
+                         * against 0x4E565633, which is "NVV3" read big-endian,
+                         * and then wants the byte at +0x0e to be 1) may put a
+                         * length or a size where the CHRP header keeps its
+                         * adler, and recomputing over the top of a write is a
+                         * quiet way of undoing it. */
+                        if (!g_str_equal(getenv("MBOOT_NVRAM_ADLER") ?: "",
+                                         "0")) {
+                            stl_le_p(store + 0x10,
+                                     const_le32(vmapple_adler32(
+                                         store + 0x14, size - 0x14)));
+                        }
+                        warn_report("vmapple: gpa 0x%" PRIx64 " store adler "
+                                    "0x%08x -> 0x%08x after the MBOOT_NVRAM_W "
+                                    "writes", from + (hit - ram), oadl,
+                                    ldl_le_p(store + 0x10));
                     }
                 }
                 if (g_str_equal(getenv("MBOOT_NVRAM_RAW") ?: "", "1") &&
