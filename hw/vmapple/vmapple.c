@@ -931,6 +931,11 @@ int vmapple_nvram_geometry(void)
     static unsigned calls;
     bool all = (g_str_equal(getenv("MBOOT_NVRAM_ALL") ?: "", "1") &&
                 calls >= 2);
+    int64_t t0 = g_get_monotonic_time();
+
+    if (g_str_equal(getenv("MBOOT_NVRAM_SKIP") ?: "", "1")) {
+        return 0;
+    }
     int seen = 0, i, j;
 
     /* Searching all of guest memory costs 30 s or more with the main loop
@@ -1111,6 +1116,18 @@ int vmapple_nvram_geometry(void)
                     "from");
     }
     return seen;
+
+    /* What the pass costs the guest. The scan is a memmem over the spans, run
+     * with the main loop held - and the main loop is where the emulated USB
+     * device model lives, which is the thing the ramdisk is trying to talk to
+     * at exactly this moment in its boot. Run 93, the one attempt that reached
+     * the restore checkpoints, predates this pass; runs 96 onward, every one of
+     * which has it, have not had the guest come back onto the bus at all. That
+     * is not proof, so the cost is measured rather than guessed, and
+     * MBOOT_NVRAM_SKIP=1 makes the pass a no-op for a control run. */
+    warn_report("vmapple: the NVRAM pass looked at %u record%s and held the "
+                "main loop for %" PRId64 " ms", seen, seen == 1 ? "" : "s",
+                (g_get_monotonic_time() - t0) / 1000);
 }
 
 #ifndef CONFIG_HVF
