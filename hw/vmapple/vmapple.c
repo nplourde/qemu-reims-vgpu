@@ -1098,7 +1098,9 @@ static bool nvram_walk_node(const uint8_t *ram, size_t max, size_t *o,
  * uploads begins at gpa 0x8ec00000, which is page aligned, so page steps lose
  * nothing that the runs have shown. */
 static bool nvram_find_tree(const uint8_t *ram, size_t len, const char *node,
-                            const char *record, struct nvram_tree *t)
+                            const char *record, struct nvram_tree *t,
+                            struct nvram_tree *why, size_t *tried,
+                            size_t *header_ok)
 {
     size_t a;
 
@@ -1109,7 +1111,16 @@ static bool nvram_find_tree(const uint8_t *ram, size_t len, const char *node,
         if (ldl_le_p(ram + a) > 0x400 || ldl_le_p(ram + a + 4) > 0x400) {
             continue;
         }
+        (*header_ok)++;
         if (!nvram_walk_node(ram, len, &o, node, record, &probe)) {
+            (*tried)++;
+            /* Keep the walk that got furthest into the window, which is the
+             * one worth printing: it is the attempt closest to describing the
+             * tree that is actually there. */
+            if (why && (!why->fail || probe.fail >= why->fail)) {
+                *why = probe;
+                why->base = a;
+            }
             continue;
         }
         probe.size = o - a;
@@ -1169,9 +1180,12 @@ static void nvram_explain(uint8_t *ram, size_t len, size_t rec, uint64_t from)
 /* Append the modelled record to /chosen of a tree in this window, if the tree
  * has no such property yet and the slack after the tree can hold it. */
 static bool nvram_grow_tree(uint8_t *ram, size_t len, const char *node,
-                            const char *record, uint64_t from)
+                            const char *record, uint64_t from,
+                            const char *where)
 {
     struct nvram_tree t;
+    struct nvram_tree why = { 0 };
+    size_t tried = 0, ok = 0;
     size_t slack = 0;
     /* One flag per branch, and neither one-shot for the whole process: run
      * 133 printed the slack refusal for iBoot's own copy, which is the first
@@ -1181,10 +1195,29 @@ static bool nvram_grow_tree(uint8_t *ram, size_t len, const char *node,
      * happened to be there, not the one the kernel reads. */
     static size_t reported_slack, reported_have, reported_insert;
 
+    static size_t reported_rec, reported_walk;
+
     if (!nvram_rec_len) {
+        if (reported_rec++ < 2) {
+            warn_report("vmapple: gpa 0x%" PRIx64 ": asked to append a store "
+                        "record to a tree, but no store record has been found "
+                        "in any window yet this boot", from);
+        }
         return false;
     }
-    if (!nvram_find_tree(ram, len, node, record, &t)) {
+    if (!nvram_find_tree(ram, len, node, record, &t, &why, &tried, &ok)) {
+        if (reported_walk++ < 3) {
+            warn_report("vmapple: gpa 0x%" PRIx64 " (%s): %zu of this window's "
+                        "%zu pages start on what could be a node header, %zu of "
+                        "those were walked, and none is a device tree with a "
+                        "/%s node: the walk that got furthest started at gpa "
+                        "0x%" PRIx64 " and stopped at gpa 0x%" PRIx64 " where "
+                        "the 32 bytes are \"%s\" and the length word after "
+                        "them is 0x%08" PRIx32,
+                        from, where,
+                        ok, len >> 12, tried, node, from + why.base,
+                        from + why.fail, why.fail_name, why.fail_raw);
+        }
         return false;
     }
     if (t.node_has_want) {
@@ -1480,7 +1513,8 @@ int vmapple_nvram_geometry(void)
                 if (nvram_armed &&
                     g_str_equal(getenv("MBOOT_NVRAM_V3") ?: "", "insert")) {
                     if (nvram_grow_tree(ram, to - from, "chosen",
-                                        "nvram-proxy-data", from)) {
+                                        "nvram-proxy-data", from,
+                                        vmapple_nvram_where_label[i])) {
                         nvram_armed = false;
                         nvram_wrote_once = true;
                     }
