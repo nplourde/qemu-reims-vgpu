@@ -901,6 +901,27 @@ static const struct {
     { "nvram-current-bank",                0 },
 };
 
+/* Where the NVRAM records actually are. The two spans the NCM rename uses are
+ * 80 MiB and 64 MiB, and a pass over both runs five needles across 720 MB of
+ * memmem with the main loop held - which at this point in a ramdisk boot is
+ * also the only thing between the guest and its USB device bring-up, because
+ * the main loop is where that model runs. Run 93, the only attempt that ever
+ * got a StartRestore accepted, predates the pass; runs 96 to 101 with it never
+ * got the guest onto the bus at all, while run 102 - the same boot with
+ * MBOOT_NVRAM_SKIP=1 - was connected to restored 24 seconds after the
+ * kernelcache. So the pass searches the two places the records have been seen
+ * in, 34 MB rather than 144: every observation so far put the property records
+ * between 0x773e0000 and 0x787d0000 (the firmware's tree, which moves from run
+ * to run) and near 0x8ec00000 (the kernel's own copy, which does not).
+ * MBOOT_NVRAM_ALL=1 still means the whole of guest RAM, for the question of
+ * whether a third copy exists anywhere. */
+static const struct {
+    uint64_t from, to;
+} vmapple_nvram_where[] = {
+    { 0x77000000, 0x79000000 },
+    { 0x8eb00000, 0x8ef00000 },
+};
+
 static const char vmapple_nvram_store[][32] = {
     "nvram-raw",
     "nvram-proxy-data",
@@ -947,15 +968,57 @@ int vmapple_nvram_geometry(void)
      * explain a probe that fails in a kernel whose other copies look fine. */
     calls++;
 
-    for (i = 0; i < (all ? 1 : G_N_ELEMENTS(vmapple_ncm_where)); i++) {
+    /* One window per call, and a cursor to resume from. A full sweep is 34 MB
+     * searched by five needles, which is 170 MB of memmem, and even that much
+     * with the main loop held was enough to stop the ramdisk ever reaching the
+     * bus: run 102 with the pass off connected to restored 24 s after the
+     * kernelcache, run 104 with the pass over these two smaller spans never got
+     * there at all in ten minutes of patience. So the work is chopped, the
+     * window is 2 MB - about 10 ms of searching per needle - and the poll timer
+     * calls this again for the next one. A sweep spans ticks rather than owning
+     * one. */
+    static struct {
+        unsigned span;
+        uint64_t off;
+        bool running;
+    } cur;
+    static unsigned sweeps;
+    const unsigned nspans = all ? 1 : G_N_ELEMENTS(vmapple_nvram_where);
+    const uint64_t span_end[] = {
+        all ? vms->memmap[VMAPPLE_MEM].base + MACHINE(vms)->ram_size :
+              vmapple_nvram_where[0].to,
+        all ? vms->memmap[VMAPPLE_MEM].base + MACHINE(vms)->ram_size :
+              vmapple_nvram_where[1].to,
+    };
+    const uint64_t WINDOW = 2u << 20;
+
+    if (!cur.running && sweeps >= 3) {
+        return 0;
+    }
+    if (!cur.running) {
+        sweeps++;
+        cur.running = true;
+        cur.span = 0;
+        cur.off = 0;
+        warn_report("vmapple: NVRAM sweep %d: searching %s in %u MiB windows, "
+                    "one per poll tick, because holding the main loop any "
+                    "longer is enough to lose the ramdisk's USB bring-up",
+                    sweeps, all ? "all of guest RAM" : "the two spans where a "
+                    "device-tree copy has been seen", (unsigned)(WINDOW >> 20));
+    }
+
+    for (i = cur.span; i < nspans; i++) {
         uint64_t from = all ? vms->memmap[VMAPPLE_MEM].base :
-                              vmapple_ncm_where[i].from;
-        uint64_t to = all ? from + MACHINE(vms)->ram_size :
-                            vmapple_ncm_where[i].to;
+                              vmapple_nvram_where[i].from;
+        uint64_t to;
+
+        from += cur.off;
+        to = MIN(span_end[i], from + WINDOW);
         uint8_t *ram = vmapple_ram(vms, from, to - from), *hit;
         uint64_t off;
 
         if (!ram) {
+            cur.off = 0;
             continue;
         }
         for (j = 0; j < G_N_ELEMENTS(vmapple_nvram_geom); j++) {
@@ -1109,14 +1172,6 @@ int vmapple_nvram_geometry(void)
         }
     }
 
-    if (!seen) {
-        warn_report("vmapple: no padded NVRAM property record in the spans a "
-                    "device-tree copy has been seen in: a kernel reading these "
-                    "copies has no geometry and no store to build a service "
-                    "from");
-    }
-    return seen;
-
     /* What the pass costs the guest. The scan is a memmem over the spans, run
      * with the main loop held - and the main loop is where the emulated USB
      * device model lives, which is the thing the ramdisk is trying to talk to
@@ -1128,6 +1183,22 @@ int vmapple_nvram_geometry(void)
     warn_report("vmapple: the NVRAM pass looked at %u record%s and held the "
                 "main loop for %" PRId64 " ms", seen, seen == 1 ? "" : "s",
                 (g_get_monotonic_time() - t0) / 1000);
+    cur.off += WINDOW;
+    if (cur.off >= span_end[i]) {
+        cur.span = i + 1;
+        cur.off = 0;
+    }
+    if (cur.span >= nspans) {
+        cur.running = false;
+    }
+
+    if (!seen && !cur.running) {
+        warn_report("vmapple: no padded NVRAM property record in the spans a "
+                    "device-tree copy has been seen in: a kernel reading these "
+                    "copies has no geometry and no store to build a service "
+                    "from");
+    }
+    return seen;
 }
 
 #ifndef CONFIG_HVF
@@ -1226,15 +1297,11 @@ static void vmapple_handoff_poll(void *opaque)
          * so run the NVRAM pass on the weaker test: once as soon as a kernel
          * address is seen, and then once a minute of guest time, by which the
          * ramdisk has had its own copy of the tree built. */
-        static int nvram_passes;
-
-        if (kernel_seen && nvram_passes < 3 &&
-            (nvram_passes == 0 || polls % 60000 == 0)) {
-            nvram_passes++;
-            warn_report("vmapple: NVRAM pass %d at poll #%llu: some vCPU is "
-                        "executing at a kernel address, so XNU is up and this "
-                        "is its device tree being read", nvram_passes,
-                        (unsigned long long)polls);
+        /* Every tick, not three times a boot: the pass is now one window of a
+         * sweep it carries across ticks, so it is the pass itself that decides
+         * when a sweep starts (three per boot, then it stops being called) and
+         * when the boot is done with. */
+        if (kernel_seen) {
             vmapple_nvram_geometry();
         }
         /* Still in iBoot, or in XNU with x0 somewhere else */
