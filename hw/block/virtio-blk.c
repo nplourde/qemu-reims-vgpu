@@ -23,6 +23,7 @@
 #include "hw/block/block.h"
 #include "hw/core/qdev-properties.h"
 #include "system/blockdev.h"
+#include "system/block-backend.h"
 #include "system/block-ram-registrar.h"
 #include "system/system.h"
 #include "system/runstate.h"
@@ -54,12 +55,52 @@ static void virtio_blk_init_request(VirtIOBlock *s, VirtQueue *vq,
     req->mr_next = NULL;
 }
 
+/*
+ * mBoot: which byte ranges does the guest actually ask Apple's two virtio-blk
+ * functions for?
+ *
+ * The device tree property /product/util/regions hands the guest a table of
+ * (id, offset, size) triples; the storage kext's
+ * AppleVirtIOUtilStorageDevice::createUtilDevice() switches on that id, and id
+ * 2 - two banks of nvram-bank-size at byte offset 0xa00000, exactly what
+ * /chosen declares - is built into the class that publishes IONVRAM. Whether
+ * our machine answers those reads has never been observed: our aux image is
+ * 2 MiB, and sector 5120 is past its end. MBOOT_BLK_LOG=1 makes every request
+ * that reaches a virtio-blk function visible - which drive (the name given to
+ * -drive id=...), what kind, at what byte offset, for how much, and with what
+ * status it was answered - so the question is answered by one boot instead of
+ * more disassembly. See docs/RESTORE-ATTEMPT.md, "NVRAM is a region of a disk,
+ * not a property of a tree".
+ */
+static void mboot_log_request(VirtIOBlockReq *req, unsigned char status)
+{
+    static int enabled = -1;
+    VirtIOBlock *s = req->dev;
+    VirtIODevice *vdev = VIRTIO_DEVICE(s);
+    const char *who;
+
+    if (enabled < 0) {
+        enabled = getenv("MBOOT_BLK_LOG") ? 1 : 0;
+    }
+    if (!enabled) {
+        return;
+    }
+
+    who = s->blk ? blk_name(s->blk) : "(no backend)";
+    error_report("mboot blk: %s type=0x%x offset=0x%llx bytes=%zu status=%u",
+                 who, (unsigned)virtio_ldl_p(vdev, &req->out.type),
+                 (unsigned long long)virtio_ldq_p(vdev, &req->out.sector)
+                     << BDRV_SECTOR_BITS,
+                 req->qiov.size, status);
+}
+
 void virtio_blk_req_complete(VirtIOBlockReq *req, unsigned char status)
 {
     VirtIOBlock *s = req->dev;
     VirtIODevice *vdev = VIRTIO_DEVICE(s);
 
     trace_virtio_blk_req_complete(vdev, req, status);
+    mboot_log_request(req, status);
 
     stb_p(&req->in->status, status);
     iov_discard_undo(&req->inhdr_undo);
