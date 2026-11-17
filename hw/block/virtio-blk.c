@@ -531,7 +531,19 @@ static uint8_t virtio_blk_handle_discard_write_zeroes(VirtIOBlockReq *req,
                          (unsigned long long)bytes64,
                          (unsigned long long)(sector << BDRV_SECTOR_BITS), r);
             if (r >= 0) {
+                /*
+                 * A return of VIRTIO_BLK_S_OK here means "the request belongs to
+                 * someone who will finish it", which is what the async paths do:
+                 * blk_aio_pdiscard() takes it and its callback completes it. The
+                 * pieces above were done synchronously, so this function is that
+                 * someone - completing here is the whole point, and leaving it
+                 * out is the bug run 194 caught: the discard landed, the ring
+                 * entry was never filled, and the guest's storage kext waited
+                 * for a completion that was never going to come.
+                 */
+                virtio_blk_req_complete(req, VIRTIO_BLK_S_OK);
                 block_acct_done(blk_get_stats(s->blk), &req->acct);
+                g_free(req);
                 return VIRTIO_BLK_S_OK;
             }
             block_acct_failed(blk_get_stats(s->blk), &req->acct);
@@ -1008,6 +1020,22 @@ static int virtio_blk_handle_request(VirtIOBlockReq *req, MultiReqBuffer *mrb)
                               &req->inhdr_undo);
 
     type = virtio_ldl_p(vdev, &req->out.type);
+
+    /*
+     * mBoot: what arrived, before anything decides its fate. Completion is
+     * logged by mboot_log_request(), which means a request this device never
+     * answers leaves no trace at all - and run 194 showed what that costs: the
+     * guest asked for the whole NAND to be discarded, the discard was done, and
+     * the machine then sat with four CPUs in machine_idle() and a restore client
+     * in restored_receive() for an hour, with nothing in any log to point at the
+     * unanswered request. `got` without a matching `status=` line is the hang.
+     */
+    if (mboot_log_enabled()) {
+        error_report("mboot blk: %s got type=0x%x sector=0x%llx in=%u out=%u",
+                     blk_name(s->blk), (unsigned)type,
+                     (unsigned long long)virtio_ldq_p(vdev, &req->out.sector),
+                     in_num, out_num);
+    }
 
     /* VIRTIO_BLK_T_OUT defines the command direction. VIRTIO_BLK_T_BARRIER
      * is an optional flag. Although a guest should not send this flag if
