@@ -72,17 +72,23 @@ static void virtio_blk_init_request(VirtIOBlock *s, VirtQueue *vq,
  * more disassembly. See docs/RESTORE-ATTEMPT.md, "NVRAM is a region of a disk,
  * not a property of a tree".
  */
-static void mboot_log_request(VirtIOBlockReq *req, unsigned char status)
+static int mboot_log_enabled(void)
 {
     static int enabled = -1;
-    VirtIOBlock *s = req->dev;
-    VirtIODevice *vdev = VIRTIO_DEVICE(s);
-    const char *who;
 
     if (enabled < 0) {
         enabled = getenv("MBOOT_BLK_LOG") ? 1 : 0;
     }
-    if (!enabled) {
+    return enabled;
+}
+
+static void mboot_log_request(VirtIOBlockReq *req, unsigned char status)
+{
+    VirtIOBlock *s = req->dev;
+    VirtIODevice *vdev = VIRTIO_DEVICE(s);
+    const char *who;
+
+    if (!mboot_log_enabled()) {
         return;
     }
 
@@ -413,6 +419,31 @@ static bool virtio_blk_sect_range_ok(VirtIOBlock *dev,
     return true;
 }
 
+/*
+ * mBoot: a whole-NAND discard, chunked.
+ *
+ * `clean_nand` asks the NAND service to format the device, and on this machine
+ * that arrives as a single VIRTIO_BLK_T_DISCARD (type 0xb) covering the disk.
+ * Run 189's root volume was 8 MiB, so the request fitted inside the limit this
+ * device advertises and answered status 0; run 191's was 128 GiB, the same
+ * request came back status 1 (`DKIOCFORMAT ioctl failed: Input/output error`
+ * in the guest, FAILURE:35 at checkpoint 0x064E), and the restore died ten
+ * checkpoints earlier than it had. A raw POSIX file discards in bounded pieces,
+ * so ask for the same thing the guest asked for in pieces of at most what was
+ * already going to be accepted, and answer the one request the way its own
+ * disk would. MBOOT_BLK_BIGDISCARD=1 arms it; the range is checked against the
+ * device before anything is thrown away.
+ */
+static int mboot_big_discard(void)
+{
+    static int v = -1;
+
+    if (v < 0) {
+        v = getenv("MBOOT_BLK_BIGDISCARD") ? 1 : 0;
+    }
+    return v;
+}
+
 static uint8_t virtio_blk_handle_discard_write_zeroes(VirtIOBlockReq *req,
     struct virtio_blk_discard_write_zeroes *dwz_hdr, bool is_write_zeroes)
 {
@@ -429,12 +460,83 @@ static uint8_t virtio_blk_handle_discard_write_zeroes(VirtIOBlockReq *req,
     max_sectors = is_write_zeroes ? s->conf.max_write_zeroes_sectors :
                   s->conf.max_discard_sectors;
 
+    if (mboot_log_enabled()) {
+        error_report("mboot blk: %s type=0x%x discard sector=0x%llx "
+                     "sectors=%u bytes=0x%llx max_sectors=%u flags=0x%x",
+                     blk_name(s->blk),
+                     (unsigned)(is_write_zeroes ? VIRTIO_BLK_T_WRITE_ZEROES :
+                                VIRTIO_BLK_T_DISCARD),
+                     (unsigned long long)sector, num_sectors,
+                     (unsigned long long)num_sectors << BDRV_SECTOR_BITS,
+                     max_sectors, flags);
+    }
+
     /*
      * max_sectors is at most BDRV_REQUEST_MAX_SECTORS, this check
      * make us sure that "num_sectors << BDRV_SECTOR_BITS" can fit in
      * the integer variable.
      */
     if (unlikely(num_sectors > max_sectors)) {
+        uint64_t bytes64 = (uint64_t)num_sectors << BDRV_SECTOR_BITS;
+        uint64_t total_sectors = 0;
+
+        /*
+         * The range check the normal path uses, virtio_blk_sect_range_ok(),
+         * refuses any span longer than BDRV_REQUEST_MAX_SECTORS - two GiB, the
+         * same number this device advertises as max_discard_sectors - so it is
+         * exactly the wrong test for a request that is too long: it would say no
+         * to the one case this branch exists for. Check what actually matters
+         * instead: that the span lies inside the device.
+         */
+        blk_get_geometry(s->blk, &total_sectors);
+        if (mboot_big_discard() &&
+            sector <= total_sectors && num_sectors <= total_sectors - sector) {
+            int64_t chunk = MIN((int64_t)max_sectors << BDRV_SECTOR_BITS,
+                                (int64_t)BDRV_REQUEST_MAX_BYTES);
+
+            if (chunk <= 0) {
+                chunk = (int64_t)BDRV_REQUEST_MAX_BYTES;
+            }
+            uint64_t off = sector << BDRV_SECTOR_BITS;
+            uint64_t left = bytes64;
+            int r = 0;
+
+            error_report("mboot blk: %s discarding 0x%llx bytes at 0x%llx in "
+                         "pieces of %lld (limit %u sectors, capacity %llu)",
+                         blk_name(s->blk),
+                         (unsigned long long)bytes64,
+                         (unsigned long long)(sector << BDRV_SECTOR_BITS),
+                         (long long)chunk, max_sectors,
+                         (unsigned long long)total_sectors);
+            block_acct_start(blk_get_stats(s->blk), &req->acct, (int64_t)bytes64,
+                             is_write_zeroes ? BLOCK_ACCT_WRITE :
+                                               BLOCK_ACCT_UNMAP);
+            while (left) {
+                int64_t n = left < (uint64_t)chunk ? (int64_t)left : chunk;
+
+                r = is_write_zeroes
+                    ? blk_pwrite_zeroes(s->blk, off, n,
+                                        (flags &
+                                         VIRTIO_BLK_WRITE_ZEROES_FLAG_UNMAP) ?
+                                        BDRV_REQ_MAY_UNMAP : 0)
+                    : blk_pdiscard(s->blk, off, n, 0);
+                if (r < 0) {
+                    break;
+                }
+                off += n;
+                left -= n;
+            }
+            error_report("mboot blk: %s discard of 0x%llx bytes at 0x%llx "
+                         "done -> %d", blk_name(s->blk),
+                         (unsigned long long)bytes64,
+                         (unsigned long long)(sector << BDRV_SECTOR_BITS), r);
+            if (r >= 0) {
+                block_acct_done(blk_get_stats(s->blk), &req->acct);
+                return VIRTIO_BLK_S_OK;
+            }
+            block_acct_failed(blk_get_stats(s->blk), &req->acct);
+            return VIRTIO_BLK_S_IOERR;
+        }
         err_status = VIRTIO_BLK_S_IOERR;
         goto err;
     }
