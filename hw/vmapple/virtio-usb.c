@@ -79,6 +79,9 @@ struct VMAppleVirtIOUSB {
 
     /* Registered with the engine while this function owns the port. */
     VMAppleVUSBFrontend frontend;
+
+    /* Re-arm after a paced batch has been handed over. */
+    QEMUTimer *pace;
 };
 
 static void vmapple_virtio_usb_write_request(VMAppleVirtIOUSB *s,
@@ -127,6 +130,26 @@ static void vmapple_virtio_usb_write_request(VMAppleVirtIOUSB *s,
 /* How many deliveries per endpoint are named before only the count continues. */
 #define VIRTIO_USB_SAMPLE 4
 
+/* How many transfers one call may hand over before coming back for the rest,
+ * and how long it waits before coming back. Both are 0/1 by default meaning no
+ * cap, and both are set from the environment (MBOOT_VUSB_PACE_BATCH,
+ * MBOOT_VUSB_PACE_MS) because whether the guest tolerates a deep burst is a
+ * fact about the guest, not about this device. See the comment on the cap in
+ * vmapple_virtio_usb_deliver() for why a cap is plausible at all. */
+static int vusb_pace_batch;
+static int vusb_pace_ms = 1;
+
+static void vmapple_virtio_usb_deliver(VMAppleVUSBState *d, void *opaque);
+
+static void vmapple_virtio_usb_pace_tick(void *opaque)
+{
+    VMAppleVirtIOUSB *s = opaque;
+
+    if (s->vusb) {
+        vmapple_virtio_usb_deliver(s->vusb, s);
+    }
+}
+
 /*
  * The engine has something for the guest and this function owns the port: hand
  * it over, one request per buffer the guest posted. Called with the BQL held,
@@ -137,6 +160,7 @@ static void vmapple_virtio_usb_deliver(VMAppleVUSBState *d, void *opaque)
     VMAppleVirtIOUSB *s = opaque;
     const VMAppleVUSBMsg *m;
     bool wrote = false;
+    int handed = 0;
 
     if (!d->pci_frontend_on) {
         /* Another front-end - the boot ROM's BDIF channel - owns the port. Its
@@ -209,11 +233,61 @@ static void vmapple_virtio_usb_deliver(VMAppleVUSBState *d, void *opaque)
         virtqueue_push(s->requests, elem, written);
         g_free(elem);
         wrote = true;
+
+        /* One notification per transfer, not one per batch.
+         *
+         * What the runs showed: three times now the guest took whole batches of
+         * our frames into its own buffers and then made nothing of part of
+         * them. Its mux counted exactly the frames it acted on, and the frames
+         * it had *not* acted on were whole transfers, sitting in buffers it had
+         * posted and we had filled: two short of us in one run, two segments in
+         * another, six segments in the next - while every buffer slot it offers
+         * stays live (no "reached the guest only after N ms" warning once in
+         * three runs, so it is never slow to post) and every frame it does send
+         * reaches us (no dropped responses either). When that happens the guest
+         * is not busy: all four of its CPUs sit parked in one kernel wait loop
+         * - an out-of-circuit wait on a flag at [x20,#0x298], with WFE between
+         * checks and a deadline being recomputed - so nothing in it is spinning,
+         * panicking or paging; it is asleep waiting for a completion that never
+         * arrives. And the wait began at the moment its block device went quiet
+         * (the last two requests in the log are FLUSHes, completed status=0).
+         *
+         * The likeliest thing on our side of that is the batching itself: one
+         * interrupt for ten transfers says "something arrived", and a driver
+         * that takes one transfer per notification then goes back to sleep with
+         * nine still in its ring. A batch of ten would show up as nine frames
+         * the guest never mentions - which is the shape of every stall we have.
+         * So notify each time we hand over a transfer, and let the guest see one
+         * reason to look per thing to look at. No feature bit is involved here:
+         * this device offers only VIRTIO_F_VERSION_1, so virtio_notify does
+         * signal every time. */
+        virtio_notify(VIRTIO_DEVICE(s), s->requests);
+
+        /* Hand over at most vusb_pace_batch transfers per go and come back for
+         * the rest on a timer.
+         *
+         * Why: the guest's own counters never mention whole transfers we have
+         * written into buffers it posted, and the group that goes missing is
+         * bigger the faster we come - two frames in one run (its mux had 2447
+         * of our 2449), two segments in another, six in a third, seven in a
+         * fourth, and in each of those the guest then slept (all four CPUs
+         * parked in one kernel wait) instead of answering a retransmission.
+         * Run 203, which is the run that got furthest, is the one where data
+         * arrived on the slowest clock - 1.4 MB/s, holes of two segments, and
+         * 81 retransmissions the guest answered. What no run has done is hand
+         * the guest a *shallow* burst on purpose. If the guest's device stack
+         * has a small fixed queue above the virtio ring and drops what does not
+         * fit, then a cap here is the whole fix, and nothing on the TCP side
+         * was ever wrong. */
+        if (vusb_pace_batch > 0 && ++handed >= vusb_pace_batch &&
+            vusb_peek_request(d) != NULL) {
+            timer_mod(s->pace, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) +
+                       (vusb_pace_ms > 0 ? vusb_pace_ms : 1));
+            break;
+        }
     }
 
-    if (wrote) {
-        virtio_notify(VIRTIO_DEVICE(s), s->requests);
-    }
+    (void)wrote;
 }
 
 /* The guest is answering: read its buffers and put them through the engine. */
@@ -356,6 +430,23 @@ static void vmapple_virtio_usb_realize(DeviceState *dev, Error **errp)
                                    vmapple_virtio_usb_kick);
     s->responses = virtio_add_queue(vdev, VQ_MAX_SIZE,
                                     vmapple_virtio_usb_kick);
+
+    {
+        const char *e = getenv("MBOOT_VUSB_PACE_BATCH");
+        vusb_pace_batch = e ? atoi(e) : 0;
+        e = getenv("MBOOT_VUSB_PACE_MS");
+        if (e) {
+            vusb_pace_ms = atoi(e);
+        }
+        if (vusb_pace_batch < 0) {
+            vusb_pace_batch = 0;
+        }
+        if (vusb_pace_ms < 1) {
+            vusb_pace_ms = 1;
+        }
+    }
+    s->pace = timer_new_ms(QEMU_CLOCK_REALTIME,
+                           vmapple_virtio_usb_pace_tick, s);
 
     s->vusb = vusb_find();
     if (!s->vusb) {
