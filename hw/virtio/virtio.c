@@ -18,6 +18,7 @@
 #include "qemu/defer-call.h"
 #include "qemu/error-report.h"
 #include "qemu/log.h"
+#include "qemu/timer.h"
 #include "qemu/main-loop.h"
 #include "qemu/module.h"
 #include "qemu/target-info.h"
@@ -2775,6 +2776,68 @@ void virtio_notify(VirtIODevice *vdev, VirtQueue *vq)
     virtio_irq(vq);
 }
 
+/* ------------------------------------------------------------------!
+ *
+ * mBoot: a heartbeat against a completion the guest was never woken for.
+ *
+ * Three restore runs (202, 204, 206) end the same way: the guest's own
+ * counters stop mentioning whole transfers we have already written into
+ * buffers the guest posted itself, every frame it has ever sent reaches us,
+ * and all four of its CPUs then sit parked at the same instruction inside one
+ * kernel wait loop - an out-of-circuit wait (dsb sy; wfe) on a flag that reads
+ * busy, with a deadline being recomputed - which is the shape of a system
+ * asleep waiting for an interrupt that never arrives. Its block device goes
+ * quiet at the same moment, having just completed two flushes with status 0.
+ *
+ * So: either the guest is missing an interrupt, or it is missing data. Those
+ * look identical from every counter we have, and they are told apart by one
+ * act: ring the completion doorbells it may have missed and see whether it
+ * starts moving again. MBOOT_VIRTIO_KICK_MS=<n> does exactly that, once
+ * every n ms, on every queue of every virtio device in the machine. A guest
+ * that was only missing an interrupt resumes the instant a beat lands and the
+ * restore stream moves; a guest that is genuinely missing data does not care,
+ * and that is the measurement. Spurious notifications are legal: a virtio
+ * driver has to cope with an interrupt that turns out to carry nothing.
+ *
+ * The beat deliberately calls virtio_irq() rather than virtio_notify(),
+ * because virtio_notify() asks virtio_should_notify() first - and a
+ * suppression there (the event_idx feature, which the block device offers by
+ * default) is one of the ways a completion can go unannounced.
+ */
+static GList *mboot_kick_devices;
+static QEMUTimer *mboot_kick_timer;
+static int mboot_kick_ms;
+static int mboot_kick_beats;
+
+static void mboot_kick_beat(void *opaque)
+{
+    GList *l;
+    int rung = 0;
+
+    for (l = mboot_kick_devices; l; l = l->next) {
+        VirtIODevice *vdev = l->data;
+        int i, n = virtio_get_num_queues(vdev);
+
+        if (!(vdev->status & VIRTIO_CONFIG_S_DRIVER_OK)) {
+            continue;
+        }
+        for (i = 0; i < n; i++) {
+            VirtQueue *vq = &vdev->vq[i];
+
+            if (!virtio_queue_ready(vq)) {
+                continue;
+            }
+            virtio_irq(vq);
+            rung++;
+        }
+    }
+    error_report("mboot kick: beat #%d rang %d queues of %u virtio devices",
+                 ++mboot_kick_beats, rung,
+                 (unsigned)g_list_length(mboot_kick_devices));
+    timer_mod(mboot_kick_timer,
+              qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + mboot_kick_ms);
+}
+
 void virtio_notify_config(VirtIODevice *vdev)
 {
     if (!(vdev->status & VIRTIO_CONFIG_S_DRIVER_OK))
@@ -4298,6 +4361,23 @@ static void virtio_device_realize(DeviceState *dev, Error **errp)
     vdev->listener.commit = virtio_memory_listener_commit;
     vdev->listener.name = "virtio";
     memory_listener_register(&vdev->listener, vdev->dma_as);
+
+    if (!mboot_kick_timer) {
+        const char *e = getenv("MBOOT_VIRTIO_KICK_MS");
+
+        mboot_kick_ms = e ? atoi(e) : 0;
+        if (mboot_kick_ms > 0) {
+            mboot_kick_timer = timer_new_ms(QEMU_CLOCK_REALTIME,
+                                            mboot_kick_beat, NULL);
+            timer_mod(mboot_kick_timer,
+                      qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + mboot_kick_ms);
+            error_report("mboot kick: armed, ringing every virtio queue of "
+                         "every device every %d ms", mboot_kick_ms);
+        }
+    }
+    if (mboot_kick_ms > 0) {
+        mboot_kick_devices = g_list_append(mboot_kick_devices, vdev);
+    }
 }
 
 static void virtio_device_unrealize(DeviceState *dev)
