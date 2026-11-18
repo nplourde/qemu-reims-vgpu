@@ -2814,6 +2814,20 @@ static void mboot_kick_beat(void *opaque)
     GList *l;
     int rung = 0;
 
+    /* Name what is being watched, once. The beat line says "3 virtio devices" and has
+     * said it for a hundred runs without saying which three, and the question this is
+     * meant to answer - is some queue on some other device the one holding the guest -
+     * cannot be answered without the names. */
+    if (mboot_kick_beats == 0) {
+        for (l = mboot_kick_devices; l; l = l->next) {
+            VirtIODevice *d = l->data;
+
+            error_report("mboot kick: watching %s with %u queues (driver ok: %s)",
+                         d->name, virtio_get_num_queues(d),
+                         (d->status & VIRTIO_CONFIG_S_DRIVER_OK) ? "yes" : "no");
+        }
+    }
+
     for (l = mboot_kick_devices; l; l = l->next) {
         VirtIODevice *vdev = l->data;
         int i, n = virtio_get_num_queues(vdev);
@@ -2826,6 +2840,39 @@ static void mboot_kick_beat(void *opaque)
 
             if (!virtio_queue_ready(vq)) {
                 continue;
+            }
+            /* mBoot: which side of the ring is empty. Every run that reaches the ASR
+             * payload ends with the guest producing nothing on every connection while
+             * still answering a control transfer on endpoint 0 (run 219), and ringing
+             * these doorbells every 500 ms for half an hour brings nothing back, so the
+             * guest is not missing an interrupt. What is left is to find out whether the
+             * guest stopped *submitting* work or stopped *collecting* the work we finish:
+             * an available ring the device has not walked holds requests the guest made
+             * and we never took, inuse are ours, and completions past the last one we
+             * signalled are ones the guest's own driver never came back for.
+             *
+             * Deliberately no guest memory is touched here. An earlier version of this
+             * read the available ring index out of the ring with vring_avail_idx(), and
+             * run 225 paid for it: a memory read on a poll tick holds the loop where the
+             * emulated USB device model gets to run, the ramdisk never finished its
+             * enumeration, and 2910 failed enumerations is the whole of that run. This is
+             * the same reason the NVRAM sweep was cut to a window per call. shadow_avail_idx
+             * is the value the device model read from the ring the last time it looked, is
+             * what virtio_queue_ready()'s own walk uses to decide there is work to do, and
+             * costs a comparison. Only a queue with something in it is named, and only for
+             * a driver that said it was ready, so an idle link costs nothing. */
+            if (vdev->status & VIRTIO_CONFIG_S_DRIVER_OK) {
+                uint16_t waiting = (uint16_t)(vq->shadow_avail_idx - vq->last_avail_idx);
+                uint16_t unread = (uint16_t)(vq->used_idx -
+                                (vq->signalled_used_valid ? vq->signalled_used
+                                                          : vq->used_idx));
+
+                if (waiting || vq->inuse || unread) {
+                    error_report("mboot kick: %s queue %u: %u descriptors submitted and not "
+                                 "taken, %u taken and not completed, %u completed and "
+                                 "never collected by the driver",
+                                 vdev->name, (unsigned)i, waiting, vq->inuse, unread);
+                }
             }
             virtio_irq(vq);
             rung++;
