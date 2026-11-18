@@ -1316,6 +1316,14 @@ static uint64_t unassigned_mem_read(void *opaque, hwaddr addr,
 #ifdef DEBUG_UNASSIGNED
     printf("Unassigned mem read " HWADDR_FMT_plx "\n", addr);
 #endif
+    /* mBoot: an Apple restore kernel pokes at a great many SoC registers this
+     * machine does not model, and every one of them comes here and is answered
+     * with zero and a silent MEMTX_ERROR. That is why a run that stops making
+     * progress has nothing to say: the guest asked something for an answer and
+     * the answer was nothing, with no trace left behind. Name the address at
+     * -d unimp so the poke at least shows up in the run log. */
+    qemu_log_mask(LOG_UNIMP, "mboot unassigned read " HWADDR_FMT_plx
+                  " size %u\n", addr, size);
     return 0;
 }
 
@@ -1325,6 +1333,8 @@ static void unassigned_mem_write(void *opaque, hwaddr addr,
 #ifdef DEBUG_UNASSIGNED
     printf("Unassigned mem write " HWADDR_FMT_plx " = 0x%"PRIx64"\n", addr, val);
 #endif
+    qemu_log_mask(LOG_UNIMP, "mboot unassigned write " HWADDR_FMT_plx
+                  " = 0x%" PRIx64 " size %u\n", addr, val, size);
 }
 
 static bool unassigned_mem_accepts(void *opaque, hwaddr addr,
