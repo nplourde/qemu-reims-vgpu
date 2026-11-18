@@ -82,6 +82,31 @@ static int mboot_log_enabled(void)
     return enabled;
 }
 
+/* Wall clock, to the millisecond, for every mboot blk line.
+ *
+ * The guest's storage work and the restore client's byte stream are logged by
+ * two different processes into two different files, and the two timelines only
+ * line up if the block lines carry a time. Run 201 is the case that wanted it:
+ * the payload froze with 33024 bytes of window unacked, the guest's root volume
+ * had taken 130 MB, and whether the guest was still writing while the window
+ * was shut or had stopped dead at that instant are two different diagnoses of
+ * the same stall. */
+static const char *mboot_stamp(void)
+{
+    static char buf[16];
+    int64_t now = g_get_real_time();
+    GDateTime *dt = g_date_time_new_from_unix_local(now / G_USEC_PER_SEC);
+
+    if (!dt) {
+        return "[?]";
+    }
+    snprintf(buf, sizeof buf, "[%02d:%02d:%02d.%03d]",
+             g_date_time_get_hour(dt), g_date_time_get_minute(dt),
+             g_date_time_get_second(dt), (int)(now % G_USEC_PER_SEC) / 1000);
+    g_date_time_unref(dt);
+    return buf;
+}
+
 static void mboot_log_request(VirtIOBlockReq *req, unsigned char status)
 {
     VirtIOBlock *s = req->dev;
@@ -93,7 +118,7 @@ static void mboot_log_request(VirtIOBlockReq *req, unsigned char status)
     }
 
     who = s->blk ? blk_name(s->blk) : "(no backend)";
-    error_report("mboot blk: %s type=0x%x offset=0x%llx bytes=%zu status=%u",
+    error_report("mboot blk: %s %s type=0x%x offset=0x%llx bytes=%zu status=%u", mboot_stamp(),
                  who, (unsigned)virtio_ldl_p(vdev, &req->out.type),
                  (unsigned long long)virtio_ldq_p(vdev, &req->out.sector)
                      << BDRV_SECTOR_BITS,
@@ -461,8 +486,8 @@ static uint8_t virtio_blk_handle_discard_write_zeroes(VirtIOBlockReq *req,
                   s->conf.max_discard_sectors;
 
     if (mboot_log_enabled()) {
-        error_report("mboot blk: %s type=0x%x discard sector=0x%llx "
-                     "sectors=%u bytes=0x%llx max_sectors=%u flags=0x%x",
+        error_report("mboot blk: %s %s type=0x%x discard sector=0x%llx "
+                     "sectors=%u bytes=0x%llx max_sectors=%u flags=0x%x", mboot_stamp(),
                      blk_name(s->blk),
                      (unsigned)(is_write_zeroes ? VIRTIO_BLK_T_WRITE_ZEROES :
                                 VIRTIO_BLK_T_DISCARD),
@@ -501,8 +526,8 @@ static uint8_t virtio_blk_handle_discard_write_zeroes(VirtIOBlockReq *req,
             uint64_t left = bytes64;
             int r = 0;
 
-            error_report("mboot blk: %s discarding 0x%llx bytes at 0x%llx in "
-                         "pieces of %lld (limit %u sectors, capacity %llu)",
+            error_report("mboot blk: %s %s discarding 0x%llx bytes at 0x%llx in "
+                         "pieces of %lld (limit %u sectors, capacity %llu)", mboot_stamp(),
                          blk_name(s->blk),
                          (unsigned long long)bytes64,
                          (unsigned long long)(sector << BDRV_SECTOR_BITS),
@@ -1031,7 +1056,7 @@ static int virtio_blk_handle_request(VirtIOBlockReq *req, MultiReqBuffer *mrb)
      * unanswered request. `got` without a matching `status=` line is the hang.
      */
     if (mboot_log_enabled()) {
-        error_report("mboot blk: %s got type=0x%x sector=0x%llx in=%u out=%u",
+        error_report("mboot blk: %s %s got type=0x%x sector=0x%llx in=%u out=%u", mboot_stamp(),
                      blk_name(s->blk), (unsigned)type,
                      (unsigned long long)virtio_ldq_p(vdev, &req->out.sector),
                      in_num, out_num);
