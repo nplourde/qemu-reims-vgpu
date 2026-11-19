@@ -151,6 +151,9 @@ static void vmapple_virtio_usb_write_request(VMAppleVirtIOUSB *s,
  * naming in the log: one guest second of a bulk endpoint taking frames and
  * answering nothing is the fact a restore run would pay to know. */
 #define VIRTIO_USB_STALE_MS 1000
+/* How soon the pump comes back to a queue it found bufferless. See the
+ * pop-NULL branch of vmapple_virtio_usb_deliver(). */
+#define VIRTIO_USB_RETRY_MS 1000
 
 /* How many deliveries per endpoint are named before only the count continues:
  * the first VIRTIO_USB_SAMPLE individually, then one counted line every
@@ -293,6 +296,20 @@ static void vmapple_virtio_usb_deliver(VMAppleVUSBState *d, void *opaque)
              * that never posts buffers would otherwise print once per frame. */
             vmapple_virtio_usb_refused(s, OUT_REFUSED_BUFFER, d,
                                        "the guest has posted no receive buffer");
+            /* Run 255 ended this way: the frame that made the guest's mux go
+             * quiet was queued here at 01:21:41.334, the driver posted its
+             * replacement buffer 18 ms later, and the pump was never entered
+             * again for that buffer - an hour afterwards the queue counters
+             * still read one chain posted (shadow 61615) and one chain never
+             * taken (last_avail 61614). Whatever the driver's doorbell did,
+             * the pump deciding "no buffers" and then sleeping on it is the
+             * thing that turns a missed kick into a dead restore: nothing
+             * else re-drives this queue from the device side. Come back at
+             * one second until the queue is empty or the port changes hands;
+             * a ring with real buffers takes the frame on the next beat, and
+             * one that genuinely has none only costs a timer wakeup. */
+            timer_mod(s->pace, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) +
+                       VIRTIO_USB_RETRY_MS);
             if (m->ep && vusb_msg_age_ms(m) >= VIRTIO_USB_STALE_MS) {
                 static int64_t last_warn_ms;
                 int64_t now = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);

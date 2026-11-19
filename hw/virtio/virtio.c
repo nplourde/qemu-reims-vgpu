@@ -2872,6 +2872,28 @@ static void mboot_kick_beat(void *opaque)
                                  "taken, %u taken and not completed, %u completed and "
                                  "never collected by the driver",
                                  vdev->name, (unsigned)i, waiting, vq->inuse, unread);
+                    /* Run 255 left a queue parked in exactly that shape for an
+                     * hour: a chain the driver had posted and the device had
+                     * never taken, with the beat ringing the interrupt at it
+                     * from one side only. An interrupt says "look at my used
+                     * ring"; it cannot say "look at my avail ring", and that
+                     * is what a stalled submitted descriptor needs. Calling
+                     * handle_output is exactly what the guest's own doorbell
+                     * write does - the same entry point, with the BQL already
+                     * held here - so a delivery that missed its kick, or a
+                     * kick that raced the ring write, or a refill posted with
+                     * no kick at all, all land on the normal drain path. The
+                     * handlers are idempotent for an empty queue, which is
+                     * every other beat. */
+                    if (vq->handle_output) {
+                        vq->handle_output(vdev, vq);
+                        if (vq->shadow_avail_idx == vq->last_avail_idx &&
+                            !vq->inuse) {
+                            error_report("mboot kick: %s queue %u recovered by "
+                                         "ringing the doorbell the guest missed",
+                                         vdev->name, (unsigned)i);
+                        }
+                    }
                 }
             }
             virtio_irq(vq);
