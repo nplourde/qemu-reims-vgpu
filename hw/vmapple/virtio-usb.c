@@ -67,6 +67,22 @@ OBJECT_DECLARE_SIMPLE_TYPE(VMAppleVirtIOUSB, VMAPPLE_VIRTIO_USB)
  * of its own. A power of two, at or above what any front-end has asked for. */
 #define VQ_MAX_SIZE                 1024
 
+/* The three ways this front-end can withhold a queued bulk OUT from the
+ * guest. Until each was a number, a stall in which the link kept writing and
+ * the device took nothing - run 236's ninety-seven seconds in which zero
+ * bulk OUT transfers reached the guest while its link writes all
+ * succeeded - left "the guest's TCP died" and "our OUT path refused" the
+ * same unread shape. (The three drop sites RESTORE-ATTEMPT.md names by
+ * symbol, g_data_ep_addr, g_abort_all, device_state, belong to Henge's
+ * device-side shim at the other end of the bridge, not to this file; this
+ * side's are these.) */
+enum VUSBOutRefusal {
+    OUT_REFUSED_PORT,     /* the port is another front-end's to write */
+    OUT_REFUSED_BUFFER,   /* the guest has posted nothing */
+    OUT_REFUSED_PACE,     /* the batch cap held the rest for the timer */
+    OUT_REFUSED_N
+};
+
 struct VMAppleVirtIOUSB {
     VirtIODevice parent_obj;
 
@@ -82,6 +98,15 @@ struct VMAppleVirtIOUSB {
 
     /* Re-arm after a paced batch has been handed over. */
     QEMUTimer *pace;
+
+    /* Bulk OUT counting: one counter per branch of enum VUSBOutRefusal,
+     * completions (frames written into a guest buffer, pushed and
+     * notified), and the deepest the engine's queue has ever been. See
+     * vmapple_virtio_usb_refused(). */
+    uint64_t out_refused[OUT_REFUSED_N];
+    uint64_t out_completed;
+    int out_depth_max;
+    int64_t out_line_ms[OUT_REFUSED_N];
 };
 
 static void vmapple_virtio_usb_write_request(VMAppleVirtIOUSB *s,
@@ -127,8 +152,40 @@ static void vmapple_virtio_usb_write_request(VMAppleVirtIOUSB *s,
  * answering nothing is the fact a restore run would pay to know. */
 #define VIRTIO_USB_STALE_MS 1000
 
-/* How many deliveries per endpoint are named before only the count continues. */
+/* How many deliveries per endpoint are named before only the count continues:
+ * the first VIRTIO_USB_SAMPLE individually, then one counted line every
+ * VIRTIO_USB_TALLY on the same endpoint. The cap without the tally was a
+ * hole: during run 245's stall the payload endpoints moved hundreds of
+ * thousands of frames and the OUT path printed nothing at all, which is the
+ * same silence that made "our OUT path refused" and "the guest froze" read
+ * alike. With the tally a transferring stream is visible as a heartbeat of
+ * its own counts, and a stall window can be read for completions and depth
+ * directly off this file instead of reconstructed from response pairs. */
 #define VIRTIO_USB_SAMPLE 4
+#define VIRTIO_USB_TALLY 4096
+/* Even at the tally, a stalled endpoint is silent: during run 245's and run
+ * 248's stalls the payload endpoint carried only a probe pair every eight
+ * seconds, so the next 4096 boundary never arrived and the OUT path printed
+ * nothing during the one window anyone was reading. Every completed delivery
+ * also gets the line when the last one was this long ago, which is at most
+ * one extra line per ten seconds in a streaming phase (4096 frames at these
+ * rates is far under that) and a steady heartbeat in a stalled one. */
+#define VIRTIO_USB_HEARTBEAT_MS 10000
+
+/* Wall clock for the lines that have to be read inside the child transcript's
+ * stamped windows. QEMU's own prefix carries no time of day. */
+static const char *vusb_stamp(void)
+{
+    static char buf[16];
+    struct timeval tv;
+    struct tm tm;
+
+    gettimeofday(&tv, NULL);
+    localtime_r(&tv.tv_sec, &tm);
+    snprintf(buf, sizeof(buf), "[%02d:%02d:%02d.%03d]",
+             tm.tm_hour, tm.tm_min, tm.tm_sec, (int)tv.tv_usec / 1000);
+    return buf;
+}
 
 /* How many transfers one call may hand over before coming back for the rest,
  * and how long it waits before coming back. Both are 0/1 by default meaning no
@@ -140,6 +197,50 @@ static int vusb_pace_batch;
 static int vusb_pace_ms = 1;
 
 static void vmapple_virtio_usb_deliver(VMAppleVUSBState *d, void *opaque);
+
+/* The counted line of one refusal branch. Rate limited to one line per
+ * second per branch, the clock the stale-buffer warning already keeps, but
+ * never holding back the first hit of a branch: a branch that normally
+ * fires zero times firing once is itself news.
+ *
+ * The line carries the three numbers that let it be read without any
+ * neighbouring line: how many frames the engine is holding for a guest
+ * buffer right now and at the deepest, and how many completions this
+ * front-end has run. A stall in which an OUT branch fires says which
+ * branch and against what depth; a stall in which none of them does says
+ * so by the completion counter going on climbing while no refusal line
+ * appears. It carries the wall clock like the MBOOT_VUSB_LOG lines, not
+ * because the rate limit needs one: the child transcript's stall window is
+ * stamped, and these lines are meant to be read inside it. */
+static void vmapple_virtio_usb_refused(VMAppleVirtIOUSB *s,
+                                       enum VUSBOutRefusal branch,
+                                       VMAppleVUSBState *d,
+                                       const char *why)
+{
+    static const char *const names[OUT_REFUSED_N] = {
+        "port", "buffer", "pace"
+    };
+    int depth = vusb_request_count(d);
+    int64_t now = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
+
+    s->out_refused[branch]++;
+    if (depth > s->out_depth_max) {
+        s->out_depth_max = depth;
+    }
+    if (s->out_refused[branch] > 1 &&
+        now - s->out_line_ms[branch] < VIRTIO_USB_STALE_MS) {
+        return;
+    }
+    s->out_line_ms[branch] = now;
+
+    warn_report("%s vmapple-virtio-usb: bulk OUT refused "
+                "here %llu times (%s: %s): %d queued now, %d deepest, "
+                "%llu completions so far",
+                vusb_stamp(),
+                (unsigned long long)s->out_refused[branch],
+                names[branch], why, depth, s->out_depth_max,
+                (unsigned long long)s->out_completed);
+}
 
 static void vmapple_virtio_usb_pace_tick(void *opaque)
 {
@@ -164,7 +265,12 @@ static void vmapple_virtio_usb_deliver(VMAppleVUSBState *d, void *opaque)
 
     if (!d->pci_frontend_on) {
         /* Another front-end - the boot ROM's BDIF channel - owns the port. Its
-         * buffers are not ours to write. */
+         * buffers are not ours to write. Counted: a frame reaching this
+         * branch mid-restore means the kernel driver let go of the port
+         * while the link kept sending, which is a different stall from the
+         * guest refusing bytes and used to be invisible. */
+        vmapple_virtio_usb_refused(s, OUT_REFUSED_PORT, d,
+                                   "another front-end owns the port");
         return;
     }
 
@@ -185,6 +291,8 @@ static void vmapple_virtio_usb_deliver(VMAppleVUSBState *d, void *opaque)
              * endpoint that answers nothing looks exactly like one that
              * receives everything and drops it. Rate-limited, since a guest
              * that never posts buffers would otherwise print once per frame. */
+            vmapple_virtio_usb_refused(s, OUT_REFUSED_BUFFER, d,
+                                       "the guest has posted no receive buffer");
             if (m->ep && vusb_msg_age_ms(m) >= VIRTIO_USB_STALE_MS) {
                 static int64_t last_warn_ms;
                 int64_t now = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
@@ -203,6 +311,10 @@ static void vmapple_virtio_usb_deliver(VMAppleVUSBState *d, void *opaque)
         }
 
         vmapple_virtio_usb_write_request(s, elem, m, &written);
+        /* The completion of this frame is counted before the lines that
+         * describe it, so "N completions total" includes the frame the line
+         * names. */
+        s->out_completed++;
         /* Both halves of the answer, stated positively: the first few bulk
          * deliveries by endpoint, so a run can say "the guest posted a buffer
          * and took this frame N ms after it was queued" instead of inferring it
@@ -210,15 +322,23 @@ static void vmapple_virtio_usb_deliver(VMAppleVUSBState *d, void *opaque)
          * is on the record. */
         if (m->ep) {
             static int seen[256];
+            static int64_t tally_ms;
+            int64_t now = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
 
             seen[m->ep]++;
-            if (seen[m->ep] <= VIRTIO_USB_SAMPLE) {
-                warn_report("vmapple-virtio-usb: guest took request type=%u "
-                            "ep=0x%02x len=%u %lld ms after it was queued "
-                            "(#%d on this endpoint, %d still queued)",
+            if (seen[m->ep] <= VIRTIO_USB_SAMPLE ||
+                seen[m->ep] % VIRTIO_USB_TALLY == 0 ||
+                now - tally_ms >= VIRTIO_USB_HEARTBEAT_MS) {
+                tally_ms = now;
+                warn_report("%s vmapple-virtio-usb: guest took request "
+                            "type=%u ep=0x%02x len=%u %lld ms after it was "
+                            "queued (#%d on this endpoint, %d still queued, "
+                            "%llu completions total)",
+                            vusb_stamp(),
                             m->type, m->ep, m->len,
                             (long long)vusb_msg_age_ms(m), seen[m->ep],
-                            vusb_request_count(d));
+                            vusb_request_count(d),
+                            (unsigned long long)s->out_completed);
             }
         }
         if (m->ep && vusb_msg_age_ms(m) >= VIRTIO_USB_STALE_MS) {
@@ -281,6 +401,9 @@ static void vmapple_virtio_usb_deliver(VMAppleVUSBState *d, void *opaque)
          * was ever wrong. */
         if (vusb_pace_batch > 0 && ++handed >= vusb_pace_batch &&
             vusb_peek_request(d) != NULL) {
+            vmapple_virtio_usb_refused(s, OUT_REFUSED_PACE, d,
+                                       "the pace cap held the rest for the "
+                                       "timer");
             timer_mod(s->pace, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) +
                        (vusb_pace_ms > 0 ? vusb_pace_ms : 1));
             break;
@@ -371,6 +494,15 @@ static int vmapple_virtio_usb_set_status(VirtIODevice *vdev, uint8_t val)
 
     trace_vmapple_virtio_usb_status(val, on);
     s->vusb->pci_frontend_on = on;
+
+    /* A new claim on the bus starts the counting at zero: the queue these
+     * counters describe was just dropped with the old session, a count "so
+     * far" that spans a session boundary answers a question nobody
+     * asked. */
+    memset(s->out_refused, 0, sizeof(s->out_refused));
+    memset(s->out_line_ms, 0, sizeof(s->out_line_ms));
+    s->out_completed = 0;
+    s->out_depth_max = 0;
     if (on) {
         /* The kernel has the port; nothing may go to the ROM's buffers again. */
         s->vusb->rom_frontend_on = false;
