@@ -11177,3 +11177,76 @@ ARMSecuritySpace arm_security_space_below_el3(CPUARMState *env)
     }
 }
 #endif /* !CONFIG_USER_ONLY */
+
+/*
+ * mboot stage1 spy: print argument registers whenever the guest enters
+ * one of a set of watched function entry points.  This lets us see the
+ * iBootStage1 breadcrumb tags, NVRAM keys and file paths live, without
+ * gdb.  Enabled by MBOOT_S1_SPY="0x700ac788,0x700ac8ec,..." .
+ */
+#ifndef CONFIG_USER_ONLY
+#define MBOOT_S1_MAX 24
+static vaddr mboot_s1_watch[MBOOT_S1_MAX];
+static int mboot_s1_nwatch = -1;
+
+static int mboot_s1_str(CPUState *cs, uint64_t addr, char *buf, int maxlen)
+{
+    int i = 0;
+    if (addr < 0x1000 || addr > 0x800000000ULL) {
+        return 0;
+    }
+    for (; i < maxlen - 1; i++) {
+        uint8_t c;
+        if (address_space_read(cs->as, addr + i, MEMTXATTRS_UNSPECIFIED,
+                               &c, 1) != MEMTX_OK || c == 0) {
+            break;
+        }
+        if (c < 0x20 || c >= 0x7f) {
+            return 0;   /* not printable: it is a number, not a string */
+        }
+        buf[i] = c;
+    }
+    buf[i] = '\0';
+    return i > 2;
+}
+
+void mboot_tb_spy(CPUState *cs)
+{
+    CPUARMState *env = cpu_env(cs);
+    vaddr pc = env->pc;
+    int i;
+
+    if (mboot_s1_nwatch < 0) {
+        const char *e = getenv("MBOOT_S1_SPY");
+        mboot_s1_nwatch = 0;
+        while (e && *e && mboot_s1_nwatch < MBOOT_S1_MAX) {
+            mboot_s1_watch[mboot_s1_nwatch++] = strtoull(e, (char **)&e, 0);
+            while (*e == ',' || *e == ' ') {
+                e++;
+            }
+        }
+    }
+    if (mboot_s1_nwatch == 0) {
+        return;
+    }
+    for (i = 0; i < mboot_s1_nwatch; i++) {
+        char s0[80], s1[80];
+        int h0, h1;
+        if (mboot_s1_watch[i] != pc) {
+            continue;
+        }
+        h0 = mboot_s1_str(cs, env->xregs[0], s0, sizeof(s0));
+        h1 = mboot_s1_str(cs, env->xregs[1], s1, sizeof(s1));
+        fprintf(stderr, "S1SPY pc=%" VADDR_PRIx " x0=%" PRIx64
+                "%s%s%s x1=%" PRIx64 "%s%s%s x2=%" PRIx64
+                " x3=%" PRIx64 " lr=%" PRIx64 "\n",
+                pc, env->xregs[0],
+                h0 ? " '" : "", h0 ? s0 : "", h0 ? "'" : "",
+                env->xregs[1],
+                h1 ? " '" : "", h1 ? s1 : "", h1 ? "'" : "",
+                env->xregs[2], env->xregs[3], env->xregs[30]);
+        fflush(stderr);
+        return;
+    }
+}
+#endif /* !CONFIG_USER_ONLY */
