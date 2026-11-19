@@ -435,12 +435,20 @@ static void vblk_cmd(uint64_t devid, BlockBackend *blk, uint64_t gp_addr,
     dma_result = dma_memory_read(&address_space_memory, gp_addr,
                                  &req, sizeof(req), MEMTXATTRS_UNSPECIFIED);
     if (dma_result != MEMTX_OK) {
+        warn_report("bdif vblk: gp_addr 0x%" HWADDR_PRIx " unreadable", gp_addr);
         goto out;
     }
 
     le2cpu_req(&req);
 
     if (req.sector.len != sizeof(sector)) {
+        warn_report("bdif vblk: gp_addr 0x%" HWADDR_PRIx
+                    " sector.len=%u != 16: sector{addr=0x%" PRIx64
+                    ",len=%u} data{addr=0x%" PRIx64 ",len=%u,flags=0x%x}"
+                    " retval{addr=0x%" PRIx64 ",len=%u}",
+                    gp_addr, req.sector.len, req.sector.addr, req.sector.len,
+                    req.data.addr, req.data.len, req.data.flags,
+                    req.retval.addr, req.retval.len);
         goto out;
     }
 
@@ -457,6 +465,7 @@ static void vblk_cmd(uint64_t devid, BlockBackend *blk, uint64_t gp_addr,
 
     /* Sanity check that we're not allocating bogus sizes */
     if (req.data.len > 128 * MiB) {
+        warn_report("bdif vblk: bogus data.len %u", req.data.len);
         goto out;
     }
 
@@ -467,18 +476,45 @@ static void vblk_cmd(uint64_t devid, BlockBackend *blk, uint64_t gp_addr,
         trace_bdif_vblk_read(devid == DEVID_AUX ? "aux" : "root",
                              req.data.addr, off, req.data.len, r);
         if (r < 0) {
+            warn_report("bdif vblk: read at off 0x%" PRIx64 " len %u failed: %d",
+                        off, req.data.len, r);
             goto out;
         }
         dma_result = dma_memory_write(&address_space_memory, req.data.addr, buf,
                                       req.data.len, MEMTXATTRS_UNSPECIFIED);
         if (dma_result == MEMTX_OK) {
             ret = VBLK_RET_SUCCESS;
+        } else {
+            warn_report("bdif vblk: dma write to 0x%" PRIx64 " failed", req.data.addr);
         }
         break;
     case VBLK_DATA_FLAGS_WRITE:
-        /* Not needed, iBoot only reads */
+        {
+            g_autofree uint8_t *wbuf = g_malloc(req.data.len);
+
+            dma_result = dma_memory_read(&address_space_memory, req.data.addr,
+                                         wbuf, req.data.len, MEMTXATTRS_UNSPECIFIED);
+            if (dma_result != MEMTX_OK) {
+                warn_report("bdif vblk: write source read from 0x%" PRIx64
+                            " failed", req.data.addr);
+                goto out;
+            }
+            r = blk_pwrite(blk, off, req.data.len, wbuf, 0);
+            trace_bdif_vblk_write(devid == DEVID_AUX ? "aux" : "root",
+                                  req.data.addr, off, req.data.len, r);
+            if (r < 0) {
+                warn_report("bdif vblk: write at off 0x%" PRIx64 " len %u failed: %d",
+                            off, req.data.len, r);
+                goto out;
+            }
+            ret = VBLK_RET_SUCCESS;
+        }
         break;
     default:
+        warn_report("bdif vblk: unknown data.flags 0x%x at sector addr 0x%"
+                    PRIx64 " (sector %u, len %u, retval addr 0x%" PRIx64 ")",
+                    req.data.flags, req.sector.addr, sector.sector,
+                    req.data.len, req.retval.addr);
         break;
     }
 
@@ -531,6 +567,26 @@ static const MemoryRegionOps bdif_ops = {
 static void bdif_realize(DeviceState *dev, Error **errp)
 {
     VMAppleBdifState *s = VMAPPLE_BDIF(dev);
+    Error *local_err = NULL;
+
+    /* The qdev drive link comes attached with read permission only. ANS
+     * drivers submit block writes (container and metadata updates) through
+     * this device, and vblk_cmd() serves them, so claim write permission on
+     * both disks. A back-end that refuses writes stays usable for reads. */
+    if (s->aux) {
+        if (blk_set_perm(s->aux, BLK_PERM_CONSISTENT_READ | BLK_PERM_WRITE,
+                         BLK_PERM_ALL, &local_err) < 0) {
+            warn_reportf_err(local_err, "bdif: aux disk stays read-only: ");
+            local_err = NULL;
+        }
+    }
+    if (s->root) {
+        if (blk_set_perm(s->root, BLK_PERM_CONSISTENT_READ | BLK_PERM_WRITE,
+                         BLK_PERM_ALL, &local_err) < 0) {
+            warn_reportf_err(local_err, "bdif: root disk stays read-only: ");
+            local_err = NULL;
+        }
+    }
 
     /* One output, for the USB channel; the machine connects it to its GIC (see
      * create_bdif). What a guest writes to REG_IRQ is Apple's own numbering of
