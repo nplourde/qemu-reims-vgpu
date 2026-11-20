@@ -849,6 +849,27 @@ typedef enum {
 #define PERM_FOREACH(i) \
     for ((i) = 0; (1ULL << (i)) <= BLK_PERM_ALL; i++)
 
+/*
+ * mboot: this machine has one NAND image file with three consumers inside one
+ * QEMU process - the CFI01 pflash units, BDIF's vblk back end, and the
+ * virtio-blk PCI functions the guest driver attaches. These byte-range locks
+ * exist to keep *other processes* off an image; inside one process it is the
+ * block layer's own permission intersection that decides who may write, and
+ * that check is untouched here. MBOOT_IMAGE_LOCKS=off skips only the file
+ * locks, which is what lets the one-NAND-three-views topology open at all:
+ * since QEMU 9.0 moved to OFD locks, a process may no longer take an
+ * exclusive write lock on an inode it already holds one on.
+ */
+static bool mboot_image_locks_off(void)
+{
+    static int cached = -1;
+    if (cached < 0) {
+        const char *e = getenv("MBOOT_IMAGE_LOCKS");
+        cached = (e && !strcmp(e, "off")) ? 1 : 0;
+    }
+    return cached == 1;
+}
+
 /* Lock bytes indicated by @perm_lock_bits and @shared_perm_lock_bits in the
  * file; if @unlock == true, also unlock the unneeded bytes.
  * @shared_perm_lock_bits is the mask of all permissions that are NOT shared.
@@ -861,6 +882,10 @@ static int raw_apply_lock_bytes(BDRVRawState *s, int fd,
     int ret;
     int i;
     uint64_t locked_perm, locked_shared_perm;
+
+    if (mboot_image_locks_off()) {
+        return 0;
+    }
 
     if (s) {
         locked_perm = s->locked_perm;
@@ -933,6 +958,10 @@ static int raw_check_lock_bytes(int fd, uint64_t perm, uint64_t shared_perm,
 {
     int ret;
     int i;
+
+    if (mboot_image_locks_off()) {
+        return 0;
+    }
 
     PERM_FOREACH(i) {
         int off = RAW_LOCK_SHARED_BASE + i;
