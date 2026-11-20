@@ -238,6 +238,17 @@ static void bdif_usb_deliver(VMAppleVUSBState *d, void *opaque)
      * its kernel driver. A buffer posted by a front-end that no longer owns the
      * port is memory the other side owns now. */
     if (!d->rom_frontend_on || !q->pending || q->done) {
+        if (!q->done && vusb_request_count(d) > 0) {
+            static int64_t last_ms;
+            int64_t now = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
+            if (now - last_ms > 2000) {
+                warn_report("bdif usb: %d request(s) waiting, guest not "
+                            "arming q0 (rom=%d pending=0x%lx done=%d)",
+                            vusb_request_count(d), d->rom_frontend_on,
+                            (unsigned long)q->pending, q->done);
+                last_ms = now;
+            }
+        }
         return;
     }
 
@@ -309,6 +320,8 @@ static void bdif_usb_write(VMAppleBdifState *s, uint64_t reg, uint64_t value)
     switch (reg) {
     case REG_UNK2:
         /* A stage of the boot chain connecting to the port, or leaving it. */
+        warn_report("bdif usb: channel owner flag -> %u (session reset)",
+                    (unsigned)value);
         s->vusb->rom_frontend_on = value != 0;
         vusb_set_online(s->vusb, value != 0);
         s->usb_q[0].pending = s->usb_q[1].pending = 0;
@@ -328,6 +341,14 @@ static void bdif_usb_write(VMAppleBdifState *s, uint64_t reg, uint64_t value)
         q->done = false;
         if (s->usb_qsel == 0) {
             q->pending = value;
+            static int armed_logged;
+            if (armed_logged < 40) {
+                warn_report("bdif usb: guest armed q0 chain 0x%lx with %d "
+                            "request(s) waiting%s", (unsigned long)value,
+                            vusb_request_count(s->vusb),
+                            armed_logged == 39 ? " (last)" : "");
+                armed_logged++;
+            }
             bdif_usb_deliver(s->vusb, s);
             break;
         }

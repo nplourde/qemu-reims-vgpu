@@ -129,7 +129,20 @@ bool vusb_queue_request(VMAppleVUSBState *d, uint8_t type, uint8_t ep,
     assert(bql_locked());
 
     if (!d->online || g_queue_get_length(&d->requests) >= VMAPPLE_VUSB_RING) {
+        static int64_t last_ms;
+        int64_t now = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
+        if (now - last_ms > 2000) {
+            warn_report("vusb: REFUSED request type=%u ep=0x%02x len=%u "
+                        "(online=%d depth=%d)", type, ep, len, d->online,
+                        g_queue_get_length(&d->requests));
+            last_ms = now;
+        }
         return false;
+    }
+    if (len) {
+        warn_report("vusb: queued OUT-side request type=%u ep=0x%02x len=%u "
+                    "depth=%d", type, ep, len,
+                    g_queue_get_length(&d->requests) + 1);
     }
 
     m = g_new0(VMAppleVUSBMsg, 1);
