@@ -11189,6 +11189,23 @@ ARMSecuritySpace arm_security_space_below_el3(CPUARMState *env)
 static vaddr mboot_s1_watch[MBOOT_S1_MAX];
 static int mboot_s1_nwatch = -1;
 
+/*
+ * mboot stage1 memory dump: at a watched entry point, print the guest memory
+ * that an argument register points at.  This answers "what is in the record the
+ * firmware is about to search" without gdb.  Enabled by
+ * MBOOT_S1_DUMP="0x7009cd40:0:0x0:0x90" - pc:regindex:offset:length, entries
+ * comma-separated.  The register index is x0..x30 (so 20 is x20, 30 is lr).
+ */
+#define MBOOT_S1_DMAX 8
+typedef struct {
+    vaddr pc;
+    int reg;
+    uint64_t off;
+    int len;
+} MBootS1Dump;
+static MBootS1Dump mboot_s1_dump[MBOOT_S1_DMAX];
+static int mboot_s1_ndump;
+
 static int mboot_s1_str(CPUState *cs, uint64_t addr, char *buf, int maxlen)
 {
     int i = 0;
@@ -11219,12 +11236,79 @@ void mboot_tb_spy(CPUState *cs)
     if (mboot_s1_nwatch < 0) {
         const char *e = getenv("MBOOT_S1_SPY");
         mboot_s1_nwatch = 0;
+        mboot_s1_ndump = 0;
         while (e && *e && mboot_s1_nwatch < MBOOT_S1_MAX) {
             mboot_s1_watch[mboot_s1_nwatch++] = strtoull(e, (char **)&e, 0);
             while (*e == ',' || *e == ' ') {
                 e++;
             }
         }
+        e = getenv("MBOOT_S1_DUMP");
+        while (e && *e && mboot_s1_ndump < MBOOT_S1_DMAX) {
+            char *end;
+            MBootS1Dump *d = &mboot_s1_dump[mboot_s1_ndump];
+            uint64_t v[4];
+            int k = 0;
+            while (k < 4 && *e) {
+                v[k++] = strtoull(e, &end, 0);
+                e = end;
+                if (*e == ':') {
+                    e++;
+                } else {
+                    break;
+                }
+            }
+            if (k == 4) {
+                d->pc = v[0];
+                d->reg = (int)v[1];
+                d->off = v[2];
+                d->len = (int)v[3];
+                if (d->reg < 0 || d->reg > 30 || d->len < 1 || d->len > 0x400) {
+                    continue;
+                }
+                mboot_s1_ndump++;
+            }
+            while (*e == ',' || *e == ' ') {
+                e++;
+            }
+        }
+    }
+    for (i = 0; i < mboot_s1_ndump; i++) {
+        MBootS1Dump *d = &mboot_s1_dump[i];
+        uint64_t base;
+        int j;
+        if (d->pc != pc) {
+            continue;
+        }
+        base = env->xregs[d->reg] + d->off;
+        fprintf(stderr, "S1DUMP pc=%" VADDR_PRIx " x%d=%" PRIx64
+                " off=%" PRIx64 " len=%d\n", pc, d->reg,
+                env->xregs[d->reg], d->off, d->len);
+        for (j = 0; j < d->len; j += 16) {
+            int n = d->len - j < 16 ? d->len - j : 16;
+            int k;
+            fprintf(stderr, "  %" PRIx64 ":", base + j);
+            for (k = 0; k < 16; k++) {
+                uint8_t c = 0;
+                if (k < n) {
+                    if (address_space_read(cs->as, base + j + k,
+                                           MEMTXATTRS_UNSPECIFIED,
+                                           &c, 1) != MEMTX_OK) {
+                        c = '?';
+                    }
+                }
+                fprintf(stderr, " %02x", c);
+            }
+            fprintf(stderr, "  ");
+            for (k = 0; k < n; k++) {
+                uint8_t c = 0;
+                address_space_read(cs->as, base + j + k,
+                                   MEMTXATTRS_UNSPECIFIED, &c, 1);
+                fprintf(stderr, "%c", (c >= 0x20 && c < 0x7f) ? c : '.');
+            }
+            fprintf(stderr, "\n");
+        }
+        fflush(stderr);
     }
     if (mboot_s1_nwatch == 0) {
         return;
