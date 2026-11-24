@@ -11206,6 +11206,21 @@ typedef struct {
 static MBootS1Dump mboot_s1_dump[MBOOT_S1_DMAX];
 static int mboot_s1_ndump;
 
+/*
+ * Reading the guest at a spy stop has to go through the page tables, not through
+ * the physical address space.  iBoot and stage1 run identity-mapped in the low
+ * physical range, so `address_space_read(cs->as, ...)` happened to do the right
+ * thing there.  `restored_external` is a user-space MH_PIE Mach-O (header flags
+ * 0x210085, MH_PIE set): its arguments are virtual addresses whose physical
+ * backing is somewhere else entirely, and reading a virtual address as a
+ * physical one prints the bytes of an unrelated page and looks completely
+ * convincing.  `cpu_memory_rw_debug` walks the guest's own translation.
+ */
+static int mboot_vread(CPUState *cs, uint64_t addr, void *buf, int len)
+{
+    return cpu_memory_rw_debug(cs, addr, buf, (size_t)len, false) == 0;
+}
+
 static int mboot_s1_str(CPUState *cs, uint64_t addr, char *buf, int maxlen)
 {
     int i = 0;
@@ -11214,8 +11229,7 @@ static int mboot_s1_str(CPUState *cs, uint64_t addr, char *buf, int maxlen)
     }
     for (; i < maxlen - 1; i++) {
         uint8_t c;
-        if (address_space_read(cs->as, addr + i, MEMTXATTRS_UNSPECIFIED,
-                               &c, 1) != MEMTX_OK || c == 0) {
+        if (!mboot_vread(cs, addr + i, &c, 1) || c == 0) {
             break;
         }
         if (c < 0x20 || c >= 0x7f) {
@@ -11291,9 +11305,7 @@ void mboot_tb_spy(CPUState *cs)
             for (k = 0; k < 16; k++) {
                 uint8_t c = 0;
                 if (k < n) {
-                    if (address_space_read(cs->as, base + j + k,
-                                           MEMTXATTRS_UNSPECIFIED,
-                                           &c, 1) != MEMTX_OK) {
+                    if (!mboot_vread(cs, base + j + k, &c, 1)) {
                         c = '?';
                     }
                 }
@@ -11302,8 +11314,9 @@ void mboot_tb_spy(CPUState *cs)
             fprintf(stderr, "  ");
             for (k = 0; k < n; k++) {
                 uint8_t c = 0;
-                address_space_read(cs->as, base + j + k,
-                                   MEMTXATTRS_UNSPECIFIED, &c, 1);
+                if (!mboot_vread(cs, base + j + k, &c, 1)) {
+                    c = '.';
+                }
                 fprintf(stderr, "%c", (c >= 0x20 && c < 0x7f) ? c : '.');
             }
             fprintf(stderr, "\n");
@@ -11317,18 +11330,33 @@ void mboot_tb_spy(CPUState *cs)
         char s0[80], s1[80];
         int h0, h1;
         if (mboot_s1_watch[i] != pc) {
-            continue;
+            /*
+             * A slid image.  `restored_external` is MH_PIE, so what the
+             * disassembly calls 0x10003b564 is really an offset from 0x100000000,
+             * and dyld adds a slide to it every boot.  Watching the absolute
+             * address then matches nothing at all, and that is indistinguishable
+             * from "this code never runs" - the trap this note exists to avoid.
+             * The image spans 2.3 MB, so its low 24 bits identify an instruction
+             * inside it uniquely; watched addresses in the user range therefore
+             * match on that offset, and only for PCs below 4 GB, so firmware
+             * addresses keep their exact meaning.
+             */
+            if (mboot_s1_watch[i] < 0x100000000ULL || pc >= 0x1000000000ULL ||
+                (pc & 0xffffffULL) != (mboot_s1_watch[i] & 0xffffffULL)) {
+                continue;
+            }
         }
         h0 = mboot_s1_str(cs, env->xregs[0], s0, sizeof(s0));
         h1 = mboot_s1_str(cs, env->xregs[1], s1, sizeof(s1));
-        fprintf(stderr, "S1SPY pc=%" VADDR_PRIx " x0=%" PRIx64
+        fprintf(stderr, "S1SPY pc=%" VADDR_PRIx " want=%" VADDR_PRIx " x0=%" PRIx64
                 "%s%s%s x1=%" PRIx64 "%s%s%s x2=%" PRIx64
-                " x3=%" PRIx64 " lr=%" PRIx64 "\n",
-                pc, env->xregs[0],
+                " x3=%" PRIx64 " x4=%" PRIx64 " x5=%" PRIx64 " lr=%" PRIx64 "\n",
+                pc, mboot_s1_watch[i], env->xregs[0],
                 h0 ? " '" : "", h0 ? s0 : "", h0 ? "'" : "",
                 env->xregs[1],
                 h1 ? " '" : "", h1 ? s1 : "", h1 ? "'" : "",
-                env->xregs[2], env->xregs[3], env->xregs[30]);
+                env->xregs[2], env->xregs[3], env->xregs[4], env->xregs[5],
+                env->xregs[30]);
         fflush(stderr);
         return;
     }
