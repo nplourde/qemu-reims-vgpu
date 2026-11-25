@@ -11350,25 +11350,57 @@ static void mboot_s1_init(void)
  * disassembled, which is a premise the whole static analysis rests on.
  */
 /*
- * mboot_tb_spy_probe: three lines naming the first translated blocks whose pc is in the
- * user range. The coverage report silently reports nothing for a user-space image if the pc
- * handed to it is not the virtual address the process sees - and the difference between
- * "the code at that offset never ran" and "the report cannot see user blocks" is the whole
- * difference between two opposite conclusions, so print the evidence rather than infer it.
- * MBOOT_S1_TBDEBUG=0 silences it along with the hook lines.
+ * mboot_tb_spy_probe: what the translation-time report is actually seeing.
+ *
+ * A coverage report that prints nothing for a watched address is ambiguous between "no block
+ * covering it was ever translated" and "the report cannot see blocks of that kind", and run 368
+ * was live with a contradiction of exactly that shape. The first version of this probe printed the
+ * first three translated blocks whose pc is at or above 0x100000000, which turned out to be a
+ * question nobody asked: those first three were XNU kernel text at 0xfffffe002a0e8b10, and after
+ * them the probe was silent whether or not process code was being translated. So classify, and
+ * count. Three classes: firmware below 0x100000000, process code in [0x100000000, 0x1000000000)
+ * where dyld puts executables, the shared cache and the heaps in these runs, and above that the
+ * kernel's high mappings. The first three of each class are named, and each class then gets a
+ * count line at 1, 10, 100, 1000 and so on, so one line in the log answers "does the report see
+ * process pages at all, and how many blocks of them". MBOOT_S1_TBDEBUG=0 silences it along with
+ * the hook lines.
  */
 void mboot_tb_spy_probe(CPUState *cs, vaddr pc, uint32_t size)
 {
-    static int seen;
+    static unsigned long n[3];
+    static unsigned long nextstep[3] = { 1, 10, 100 };
+    static const unsigned long growth[8] = { 10, 100, 1000, 10000, 100000, 1000000,
+                                             10000000, 0 };
+    static int growth_at[3];
+    static const char *name[3] = { "fw", "proc", "hi" };
+    unsigned long step;
+    int cls;
 
-    if (!mboot_s1_tbdebug || pc < 0x100000000ULL) {
+    if (!mboot_s1_tbdebug) {
         return;
     }
-    if (seen++ < 3) {
-        fprintf(stderr, "S1TB user: tb=%" VADDR_PRIx " size=%u lo24=%" VADDR_PRIx "\n",
-                pc, size, pc & 0xffffffULL);
-        fflush(stderr);
+    if (pc < 0x100000000ULL) {
+        cls = 0;
+    } else if (pc < 0x1000000000ULL) {
+        cls = 1;
+    } else {
+        cls = 2;
     }
+    if (n[cls] < 3) {
+        fprintf(stderr, "S1TB first %s: tb=%" VADDR_PRIx " size=%u lo24=%" VADDR_PRIx "\n",
+                name[cls], pc, size, pc & 0xffffffULL);
+    }
+    n[cls]++;
+    step = growth[growth_at[cls]];
+    if (step && n[cls] >= step) {
+        while (growth[growth_at[cls]] && n[cls] >= growth[growth_at[cls]]) {
+            growth_at[cls]++;
+        }
+        fprintf(stderr, "S1TB count %s=%lu total=%lu+%lu+%lu (last tb=%" VADDR_PRIx
+                " size=%u)\n", name[cls], n[cls], n[0], n[1], n[2], pc, size);
+    }
+    (void)nextstep;
+    fflush(stderr);
 }
 
 void mboot_tb_spy_tb(CPUState *cs, vaddr pc, uint32_t size, uint32_t icount)
