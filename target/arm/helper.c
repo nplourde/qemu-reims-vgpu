@@ -11185,9 +11185,45 @@ ARMSecuritySpace arm_security_space_below_el3(CPUARMState *env)
  * gdb.  Enabled by MBOOT_S1_SPY="0x700ac788,0x700ac8ec,..." .
  */
 #ifndef CONFIG_USER_ONLY
-#define MBOOT_S1_MAX 24
+#define MBOOT_S1_MAX 32
 static vaddr mboot_s1_watch[MBOOT_S1_MAX];
 static int mboot_s1_nwatch = -1;
+static int mboot_s1_hits[MBOOT_S1_MAX];
+static int mboot_s1_capped[MBOOT_S1_MAX];
+static int mboot_s1_cap = 64;
+static int mboot_s1_tbdebug = 1;
+
+/*
+ * The slid address of a watched address inside a translation block that begins
+ * at block_pc, or 0 when that block does not contain it.
+ *
+ * `restored_external` is MH_PIE (mach_header_64 flags 0x210085, MH_PIE set): dyld
+ * adds a slide to 0x100000000 every boot, so a watched absolute address matches
+ * nothing the guest executes, and "no hits" is indistinguishable from "this code
+ * never runs" - the trap this exists to avoid. The image spans 2.3 MB and the mask
+ * covers 16 MB, so the low 24 bits name exactly one instruction inside it, and one
+ * such address can fall inside a block shorter than the mask. Watched addresses
+ * below 0x100000000 keep their exact meaning, which is what the stage1 firmware
+ * spies rely on, and blocks outside the user range are not slid images.
+ */
+static vaddr mboot_s1_in_block(vaddr want, vaddr block_pc, uint32_t size)
+{
+    vaddr a;
+    if (want < 0x100000000ULL) {
+        /*
+         * Firmware addresses keep their exact meaning.  Containment is the right
+         * test here: a watched address in the middle of a block was reached, and
+         * the entry spy's own call passes size 4, which reduces containment to
+         * "this block starts at the watched address".
+         */
+        return (want >= block_pc && want < block_pc + size) ? want : 0;
+    }
+    if (block_pc < 0x100000000ULL || block_pc >= 0x1000000000ULL) {
+        return 0;
+    }
+    a = block_pc + ((want - block_pc) & 0xffffffULL);
+    return a < block_pc + size ? a : 0;
+}
 
 /*
  * mboot stage1 memory dump: at a watched entry point, print the guest memory
@@ -11241,16 +11277,33 @@ static int mboot_s1_str(CPUState *cs, uint64_t addr, char *buf, int maxlen)
     return i > 2;
 }
 
-void mboot_tb_spy(CPUState *cs)
+/*
+ * Watched entry points are also reported at translation time, in mboot_tb_spy_tb.
+ * That is the question the entry spy cannot answer on its own: arm64 ends a direct
+ * branch with gen_goto_tb, which links two blocks inside generated code, so once
+ * linked, the callee is entered without coming back through cpu_tb_exec where the
+ * entry hook lives. An entry hit is therefore biased towards blocks reached
+ * through an indirect branch or after the link was broken, and the absence of one
+ * says nothing. A block is translated only when the guest has run up to it, so a
+ * translation-time report is a reachability fact.
+ */
+static void mboot_s1_init(void)
 {
-    CPUARMState *env = cpu_env(cs);
-    vaddr pc = env->pc;
-    int i;
-
-    if (mboot_s1_nwatch < 0) {
+    if (mboot_s1_nwatch >= 0) {
+        return;
+    }
+    {
         const char *e = getenv("MBOOT_S1_SPY");
+        const char *c = getenv("MBOOT_S1_MAXHITS");
         mboot_s1_nwatch = 0;
         mboot_s1_ndump = 0;
+        if (c && *c) {
+            mboot_s1_cap = (int)strtol(c, NULL, 0);
+        }
+        c = getenv("MBOOT_S1_TBDEBUG");
+        if (c && *c == '0') {
+            mboot_s1_tbdebug = 0;
+        }
         while (e && *e && mboot_s1_nwatch < MBOOT_S1_MAX) {
             mboot_s1_watch[mboot_s1_nwatch++] = strtoull(e, (char **)&e, 0);
             while (*e == ',' || *e == ' ') {
@@ -11287,11 +11340,87 @@ void mboot_tb_spy(CPUState *cs)
             }
         }
     }
+}
+
+/*
+ * Report the watched addresses covered by a block that was just translated.
+ * Called from tb_gen_code, where the guest's own instruction bytes are still the
+ * ones that were translated, and printed with them: the same four words can be
+ * compared against the disassembly to check that the running image is the image we
+ * disassembled, which is a premise the whole static analysis rests on.
+ */
+void mboot_tb_spy_tb(CPUState *cs, vaddr pc, uint32_t size, uint32_t icount)
+{
+    int i;
+
+    mboot_s1_init();
+    if (mboot_s1_nwatch == 0) {
+        return;
+    }
+    if (mboot_s1_tbdebug) {
+        /*
+         * Three lines saying the hook is wired up and the watch list parsed. A run
+         * with no S1TB coverage lines is otherwise ambiguous between "this code does
+         * not run" and "the report is broken", and that distinction has already cost
+         * this project one misread run. Set MBOOT_S1_TBDEBUG=0 to silence.
+         */
+        static int once;
+        if (once < 3) {
+            once++;
+            fprintf(stderr, "S1TB hook: nwatch=%d cap=%d tb=%" VADDR_PRIx
+                    " size=%u icount=%u\n", mboot_s1_nwatch, mboot_s1_cap,
+                    pc, size, icount);
+            fflush(stderr);
+        }
+    }
+    for (i = 0; i < mboot_s1_nwatch; i++) {
+        vaddr a = mboot_s1_in_block(mboot_s1_watch[i], pc, size);
+        uint32_t w[4] = { 0, 0, 0, 0 };
+        int k;
+        if (a == 0) {
+            continue;
+        }
+        if (mboot_s1_capped[i]) {
+            continue;
+        }
+        if (++mboot_s1_hits[i] > mboot_s1_cap) {
+            fprintf(stderr, "S1TB cap want=%" VADDR_PRIx " after %d blocks; "
+                    "further blocks covering it are not reported\n",
+                    mboot_s1_watch[i], mboot_s1_cap);
+            mboot_s1_capped[i] = 1;
+            fflush(stderr);
+            continue;
+        }
+        for (k = 0; k < 4; k++) {
+            uint8_t b[4];
+            if (mboot_vread(cs, a + 4 * k, b, 4)) {
+                w[k] = b[0] | (b[1] << 8) | (b[2] << 16) | ((uint32_t)b[3] << 24);
+            } else {
+                w[k] = 0xdeadbeef;
+            }
+        }
+        fprintf(stderr, "S1TB tb=%" VADDR_PRIx " size=%u want=%" VADDR_PRIx
+                " at=%" VADDR_PRIx " slide=%" VADDR_PRIx " into_tb=%u hits=%d"
+                " insns=%u words=%08x %08x %08x %08x\n",
+                pc, size, mboot_s1_watch[i], a, a - mboot_s1_watch[i],
+                (unsigned)(a - pc), mboot_s1_hits[i],
+                icount, w[0], w[1], w[2], w[3]);
+        fflush(stderr);
+    }
+}
+
+void mboot_tb_spy(CPUState *cs)
+{
+    CPUARMState *env = cpu_env(cs);
+    vaddr pc = env->pc;
+    int i;
+
+    mboot_s1_init();
     for (i = 0; i < mboot_s1_ndump; i++) {
         MBootS1Dump *d = &mboot_s1_dump[i];
         uint64_t base;
         int j;
-        if (d->pc != pc) {
+        if (mboot_s1_in_block(d->pc, pc, 4) != pc) {
             continue;
         }
         base = env->xregs[d->reg] + d->off;
@@ -11329,22 +11458,8 @@ void mboot_tb_spy(CPUState *cs)
     for (i = 0; i < mboot_s1_nwatch; i++) {
         char s0[80], s1[80];
         int h0, h1;
-        if (mboot_s1_watch[i] != pc) {
-            /*
-             * A slid image.  `restored_external` is MH_PIE, so what the
-             * disassembly calls 0x10003b564 is really an offset from 0x100000000,
-             * and dyld adds a slide to it every boot.  Watching the absolute
-             * address then matches nothing at all, and that is indistinguishable
-             * from "this code never runs" - the trap this note exists to avoid.
-             * The image spans 2.3 MB, so its low 24 bits identify an instruction
-             * inside it uniquely; watched addresses in the user range therefore
-             * match on that offset, and only for PCs below 4 GB, so firmware
-             * addresses keep their exact meaning.
-             */
-            if (mboot_s1_watch[i] < 0x100000000ULL || pc >= 0x1000000000ULL ||
-                (pc & 0xffffffULL) != (mboot_s1_watch[i] & 0xffffffULL)) {
-                continue;
-            }
+        if (mboot_s1_in_block(mboot_s1_watch[i], pc, 4) != pc) {
+            continue;
         }
         h0 = mboot_s1_str(cs, env->xregs[0], s0, sizeof(s0));
         h1 = mboot_s1_str(cs, env->xregs[1], s1, sizeof(s1));

@@ -503,6 +503,25 @@ TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s)
     tcg_tb_insert(tb);
 
     /*
+     * mboot: report which watched addresses this block covers, and the guest
+     * instruction words at them. A block is translated only once the guest has run
+     * to it, so this is a reachability fact, unlike the entry spy in target/arm:
+     * gen_goto_tb links blocks inside generated code, and a linked callee never
+     * passes back through cpu_tb_exec, where the entry hook sits.
+     */
+    {
+        extern void mboot_tb_spy_tb(CPUState *cs, vaddr pc, uint32_t size,
+                                    uint32_t icount);
+        /*
+         * Pass s.pc, not tb->pc.  With CF_PCREL (the default here) the block is
+         * keyed by physical page and its opcodes carry no absolute address, so
+         * tb->pc reads as 0 for a block that the translator log names
+         * 0x40000000; the virtual address lives in s.pc and in ENV.
+         */
+        mboot_tb_spy_tb(cpu, s.pc, tb->size, tb->icount);
+    }
+
+    /*
      * If the TB is not associated with a physical RAM page then it must be
      * a temporary one-insn TB.
      *
