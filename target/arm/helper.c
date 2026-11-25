@@ -11386,6 +11386,23 @@ void mboot_tb_spy_tb(CPUState *cs, vaddr pc, uint32_t size, uint32_t icount)
          * not run" and "the report is broken", and that distinction has already cost
          * this project one misread run. Set MBOOT_S1_TBDEBUG=0 to silence.
          */
+        /*
+         * And one line naming the whole watch list. A run's log has to record which
+         * addresses it watched: without it, "no coverage line for X" cannot even be
+         * checked to mean X was on the list, and the command line that set the
+         * variable is not kept anywhere near the log.
+         */
+        static int listed;
+        if (!listed) {
+            int j;
+            listed = 1;
+            fprintf(stderr, "S1TB watch: nwatch=%d cap=%d", mboot_s1_nwatch, mboot_s1_cap);
+            for (j = 0; j < mboot_s1_nwatch; j++) {
+                fprintf(stderr, " %" VADDR_PRIx, mboot_s1_watch[j]);
+            }
+            fprintf(stderr, "\n");
+            fflush(stderr);
+        }
         static int once;
         if (once < 3) {
             once++;
@@ -11479,21 +11496,38 @@ void mboot_tb_spy(CPUState *cs)
     }
     for (i = 0; i < mboot_s1_nwatch; i++) {
         char s0[80], s1[80];
-        int h0, h1;
+        int h0, h1, k;
+        uint32_t w[4] = { 0, 0, 0, 0 };
         if (mboot_s1_in_block(mboot_s1_watch[i], pc, 4) != pc) {
             continue;
         }
         h0 = mboot_s1_str(cs, env->xregs[0], s0, sizeof(s0));
         h1 = mboot_s1_str(cs, env->xregs[1], s1, sizeof(s1));
+        /*
+         * The instruction words at the stop.  A hit is only about this image if the bytes
+         * under that pc are the bytes of the image that was disassembled: matching on low 24
+         * bits is slide-tolerant, which also makes it image-agnostic, and run 366's return
+         * addresses turned out to sit at places where the file has a different instruction.
+         * Printing the words makes every hit carry its own premise check.
+         */
+        for (k = 0; k < 4; k++) {
+            uint8_t b[4];
+            if (mboot_vread(cs, pc + 4 * k, b, 4)) {
+                w[k] = 0xdeadbeef;
+            } else {
+                w[k] = b[0] | (b[1] << 8) | (b[2] << 16) | ((uint32_t)b[3] << 24);
+            }
+        }
         fprintf(stderr, "S1SPY pc=%" VADDR_PRIx " want=%" VADDR_PRIx " x0=%" PRIx64
                 "%s%s%s x1=%" PRIx64 "%s%s%s x2=%" PRIx64
-                " x3=%" PRIx64 " x4=%" PRIx64 " x5=%" PRIx64 " lr=%" PRIx64 "\n",
+                " x3=%" PRIx64 " x4=%" PRIx64 " x5=%" PRIx64 " lr=%" PRIx64
+                " words=%08x %08x %08x %08x\n",
                 pc, mboot_s1_watch[i], env->xregs[0],
                 h0 ? " '" : "", h0 ? s0 : "", h0 ? "'" : "",
                 env->xregs[1],
                 h1 ? " '" : "", h1 ? s1 : "", h1 ? "'" : "",
                 env->xregs[2], env->xregs[3], env->xregs[4], env->xregs[5],
-                env->xregs[30]);
+                env->xregs[30], w[0], w[1], w[2], w[3]);
         fflush(stderr);
         return;
     }
