@@ -512,6 +512,7 @@ TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s)
     {
         extern void mboot_tb_spy_tb(CPUState *cs, vaddr pc, uint32_t size,
                                     uint32_t icount);
+        extern void mboot_tb_spy_probe(CPUState *cs, vaddr pc, uint32_t size);
         /*
          * Pass s.pc, not tb->pc.  With CF_PCREL (the default here) the block is
          * keyed by physical page and its opcodes carry no absolute address, so
@@ -519,6 +520,7 @@ TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s)
          * 0x40000000; the virtual address lives in s.pc and in ENV.
          */
         mboot_tb_spy_tb(cpu, s.pc, tb->size, tb->icount);
+        mboot_tb_spy_probe(cpu, s.pc, tb->size);
     }
 
     /*

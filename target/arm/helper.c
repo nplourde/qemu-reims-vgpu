@@ -11349,6 +11349,28 @@ static void mboot_s1_init(void)
  * compared against the disassembly to check that the running image is the image we
  * disassembled, which is a premise the whole static analysis rests on.
  */
+/*
+ * mboot_tb_spy_probe: three lines naming the first translated blocks whose pc is in the
+ * user range. The coverage report silently reports nothing for a user-space image if the pc
+ * handed to it is not the virtual address the process sees - and the difference between
+ * "the code at that offset never ran" and "the report cannot see user blocks" is the whole
+ * difference between two opposite conclusions, so print the evidence rather than infer it.
+ * MBOOT_S1_TBDEBUG=0 silences it along with the hook lines.
+ */
+void mboot_tb_spy_probe(CPUState *cs, vaddr pc, uint32_t size)
+{
+    static int seen;
+
+    if (!mboot_s1_tbdebug || pc < 0x100000000ULL) {
+        return;
+    }
+    if (seen++ < 3) {
+        fprintf(stderr, "S1TB user: tb=%" VADDR_PRIx " size=%u lo24=%" VADDR_PRIx "\n",
+                pc, size, pc & 0xffffffULL);
+        fflush(stderr);
+    }
+}
+
 void mboot_tb_spy_tb(CPUState *cs, vaddr pc, uint32_t size, uint32_t icount)
 {
     int i;
