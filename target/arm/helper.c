@@ -11194,6 +11194,38 @@ static int mboot_s1_cap = 64;
 static int mboot_s1_tbdebug = 1;
 
 /*
+ * Signature mode (MBOOT_S1_REF=<path to the reference binary>).
+ *
+ * The slid-address test below cannot work, and runs 368, 369 and 370 are the proof: each
+ * printed zero user-range coverage lines while patch 0072's classified probe in run 370
+ * printed "S1TB count proc=10000" - the translator had generated ten thousand blocks in
+ * [0x100000000, 0x1000000000) and not one of them matched a watched address. What the
+ * test actually requires is (want - block_pc) mod 2^24 < size, i.e. a slide whose low 24
+ * bits are zero, and dyld's slide is 16 KB granular, not 16 MB. So a match needs to be
+ * slide-free, and the only slide-free identity is the bytes themselves: take the 16 bytes
+ * at each watched address out of the reference file, then look for that pattern anywhere
+ * inside each block the translator makes. A hit is both a reachability fact and an
+ * identity fact, and the slid address - which is what the test was groping for - falls
+ * out as found_at minus want.
+ *
+ * The reference file is read at startup with the image's own file layout, which for this
+ * binary is VA - 0x100000000 == file offset for every segment; if that ever stops being
+ * true the signatures are wrong bytes and the printed words say so.
+ */
+#define MBOOT_S1_SIGLEN 64
+#define MBOOT_S1_SIGMIN 16
+static uint8_t mboot_s1_sig[MBOOT_S1_MAX][MBOOT_S1_SIGLEN];
+static int mboot_s1_siglen[MBOOT_S1_MAX];
+static int mboot_s1_cmpsig[MBOOT_S1_MAX];
+static int mboot_s1_sigvet;
+static int mboot_s1_sigvalid[MBOOT_S1_MAX];
+static int mboot_s1_sighits[MBOOT_S1_MAX];
+static int mboot_s1_sigcapped[MBOOT_S1_MAX];
+static int mboot_s1_slide_told[MBOOT_S1_MAX];
+static int mboot_s1_nsig;
+static int mboot_s1_sigreadfail;
+
+/*
  * The slid address of a watched address inside a translation block that begins
  * at block_pc, or 0 when that block does not contain it.
  *
@@ -11201,10 +11233,13 @@ static int mboot_s1_tbdebug = 1;
  * adds a slide to 0x100000000 every boot, so a watched absolute address matches
  * nothing the guest executes, and "no hits" is indistinguishable from "this code
  * never runs" - the trap this exists to avoid. The image spans 2.3 MB and the mask
- * covers 16 MB, so the low 24 bits name exactly one instruction inside it, and one
- * such address can fall inside a block shorter than the mask. Watched addresses
- * below 0x100000000 keep their exact meaning, which is what the stage1 firmware
- * spies rely on, and blocks outside the user range are not slid images.
+ * covers 16 MB, so the low 24 bits name exactly one instruction inside it - but the
+ * match only holds for a slide that is a multiple of 16 MB, and dyld slides by 16 KB.
+ * Runs 368/369/370 printed no user-range coverage line at all against 10000+ user-range
+ * translated blocks, which is this test failing rather than the code not running; see
+ * the signature mode above, which is what to use for user addresses.
+ * Watched addresses below 0x100000000 keep their exact meaning, which is what the
+ * stage1 firmware spies rely on, and blocks outside the user range are not slid images.
  */
 static vaddr mboot_s1_in_block(vaddr want, vaddr block_pc, uint32_t size)
 {
@@ -11339,6 +11374,50 @@ static void mboot_s1_init(void)
                 e++;
             }
         }
+        /*
+         * Signature mode: pull the bytes at each watched user address out of the
+         * reference binary, so a translated block can be recognised by what it
+         * contains rather than by an address no slide makes equal.
+         */
+        c = getenv("MBOOT_S1_REF");
+        if (c && *c) {
+            FILE *f = g_fopen(c, "rb");
+            if (f == NULL) {
+                fprintf(stderr, "S1TB sig: cannot open MBOOT_S1_REF=%s; user addresses "
+                        "fall back to the slid-address test, which needs a slide that "
+                        "is a multiple of 16 MB and so matches nothing here\n", c);
+            } else {
+                int j, got;
+                for (j = 0; j < mboot_s1_nwatch; j++) {
+                    vaddr w = mboot_s1_watch[j];
+                    long off;
+                    if (w < 0x100000000ULL) {
+                        continue;
+                    }
+                    off = (long)(w - 0x100000000ULL);
+                    if (fseek(f, off, SEEK_SET) != 0) {
+                        fprintf(stderr, "S1TB sig: want=%" VADDR_PRIx ": cannot seek to file "
+                                "offset 0x%lx of %s\n", w, (unsigned long)off, c);
+                        continue;
+                    }
+                    got = (int)fread(mboot_s1_sig[j], 1, MBOOT_S1_SIGLEN, f);
+                    if (got < MBOOT_S1_SIGMIN) {
+                        fprintf(stderr, "S1TB sig: want=%" VADDR_PRIx ": cannot read %d "
+                                "bytes at file offset 0x%lx of %s\n",
+                                w, MBOOT_S1_SIGMIN, (unsigned long)off, c);
+                        continue;
+                    }
+                    mboot_s1_siglen[j] = got;
+                    mboot_s1_sigvalid[j] = 1;
+                    mboot_s1_nsig++;
+                }
+                fprintf(stderr, "S1TB sig: %d of %d watched addresses carry a signature of up to %d "
+                        "bytes (at least %d must agree) from %s\n", mboot_s1_nsig,
+                        mboot_s1_nwatch, MBOOT_S1_SIGLEN, MBOOT_S1_SIGMIN, c);
+                fclose(f);
+            }
+            fflush(stderr);
+        }
     }
 }
 
@@ -11388,7 +11467,7 @@ void mboot_tb_spy_probe(CPUState *cs, vaddr pc, uint32_t size)
     }
     if (n[cls] < 3) {
         fprintf(stderr, "S1TB first %s: tb=%" VADDR_PRIx " size=%u lo24=%" VADDR_PRIx "\n",
-                name[cls], pc, size, pc & 0xffffffULL);
+                name[cls], pc, size, (vaddr)(pc & 0xffffffULL));
     }
     n[cls]++;
     step = growth[growth_at[cls]];
@@ -11444,6 +11523,126 @@ void mboot_tb_spy_tb(CPUState *cs, vaddr pc, uint32_t size, uint32_t icount)
             fflush(stderr);
         }
     }
+    /*
+     * Signature pass, before the address pass: a block whose bytes contain one of the
+     * reference signatures is a block the guest reached, whatever slide it is under.
+     */
+    if (mboot_s1_nsig) {
+        uint8_t blk[512];
+        uint32_t n = size;
+        int trunc = 0;
+        if (n > sizeof(blk)) {
+            n = sizeof(blk);
+            trunc = 1;
+        }
+        /* MBOOT_S1_SIGMIN, not SIGLEN: a block shorter than the whole reference window
+         * can still be identified, by comparing as far as the block reaches. */
+        if (n >= MBOOT_S1_SIGMIN && mboot_vread(cs, pc, blk, (int)n)) {
+            int s;
+            for (s = 0; s < mboot_s1_nwatch; s++) {
+                uint32_t off;
+                vaddr found = 0;
+                uint32_t w[4], x[4];
+                int k;
+                if (!mboot_s1_sigvalid[s] || mboot_s1_sigcapped[s]) {
+                    continue;
+                }
+                /*
+                 * The first 16 bytes of an arm64e function are usually the standard
+                 * prologue, and thousands of functions share it - iBootStage1 matched
+                 * `pacibsp; stp x29,x30; stp x23,x24,...; add x29,sp,#0` at 1654 places
+                 * in the first five minutes of run 371. So the pattern is only the first
+                 * MBOOT_S1_SIGMIN bytes and the identity is how far the agreement goes:
+                 * compare up to the block's end or the reference window, whichever is
+                 * shorter, and print that number (cmp=) so each line says how strong it is.
+                 */
+                for (off = 0; off + MBOOT_S1_SIGMIN <= n; off += 4) {
+                    int want_cmp = n - off;
+                    if (want_cmp > mboot_s1_siglen[s]) {
+                        want_cmp = mboot_s1_siglen[s];
+                    }
+                    if (want_cmp > (int)sizeof(blk) - (int)off) {
+                        want_cmp = (int)sizeof(blk) - (int)off;
+                    }
+                    if (memcmp(blk + off, mboot_s1_sig[s], want_cmp) == 0) {
+                        vaddr cand = pc + off;
+                        /*
+                         * A real sighting is the image's entry point under its slide, and a
+                         * mach-o image is mapped at an address that is a multiple of its
+                         * alignment (0x4000 for this one), so (found - want) is too. Run
+                         * 373's first proc-class hits had slide=519c1cc, 4eaae1c and
+                         * 34031d0 - not page multiples, so not the image: prologue
+                         * collisions in other process mappings.
+                         */
+                        if ((cand - mboot_s1_watch[s]) & (vaddr)0x3fff) {
+                            if (++mboot_s1_sigvet < 1000) {
+                                fprintf(stderr, "S1TB sigvet: want=%" VADDR_PRIx
+                                        " candidate=%" VADDR_PRIx " cmp=%d rejected:"
+                                        " slide is not a multiple of 16 KB\n",
+                                        mboot_s1_watch[s], cand, want_cmp);
+                            } else if (mboot_s1_sigvet == 1000) {
+                                fprintf(stderr, "S1TB sigvet: 1000 candidates rejected so far"
+                                        " on slide alignment alone\n");
+                            }
+                            continue;
+                        }
+                        found = cand;
+                        mboot_s1_cmpsig[s] = want_cmp;
+                        break;
+                    }
+                }
+                if (found == 0) {
+                    continue;
+                }
+                if (++mboot_s1_sighits[s] > mboot_s1_cap) {
+                    fprintf(stderr, "S1TB sig cap want=%" VADDR_PRIx " after %d matching "
+                            "blocks; further matches are not reported\n",
+                            mboot_s1_watch[s], mboot_s1_sighits[s]);
+                    mboot_s1_sigcapped[s] = 1;
+                    fflush(stderr);
+                    continue;
+                }
+                for (k = 0; k < 4; k++) {
+                    memcpy(w + k, mboot_s1_sig[s] + 4 * k, 4);
+                    x[k] = 0;
+                    if (off + MBOOT_S1_SIGLEN + 4 * (k + 1) <= n) {
+                        memcpy(x + k, blk + off + MBOOT_S1_SIGLEN + 4 * k, 4);
+                    }
+                }
+                fprintf(stderr, "S1TB sig tb=%" VADDR_PRIx " size=%u want=%" VADDR_PRIx
+                        " found_at=%" VADDR_PRIx " atcls=%s slide=%" VADDR_PRIx
+                        " off_in_tb=%u cmp=%d trunc=%d insns=%u hits=%d"
+                        " words=%08x %08x %08x %08x nxt=%08x %08x %08x %08x\n",
+                        pc, size, mboot_s1_watch[s], found,
+                        found < 0x100000000ULL ? "fw" :
+                        (found < 0x1000000000ULL ? "proc" : "hi"),
+                        found - mboot_s1_watch[s], off, mboot_s1_cmpsig[s],
+                        trunc, icount, mboot_s1_sighits[s],
+                        w[0], w[1], w[2], w[3], x[0], x[1], x[2], x[3]);
+                if (!mboot_s1_slide_told[s]) {
+                    mboot_s1_slide_told[s] = 1;
+                    fprintf(stderr, "S1TB slide: want=%" VADDR_PRIx " found_at=%"
+                            VADDR_PRIx " slide=%" VADDR_PRIx "\n",
+                            mboot_s1_watch[s], found, found - mboot_s1_watch[s]);
+                }
+                fflush(stderr);
+            }
+        } else if (n >= MBOOT_S1_SIGMIN && mboot_s1_sigreadfail < 3) {
+            /*
+             * A block shorter than a signature is not a failure to look, and saying so
+             * three times would bury the real failures. Note that this read does fail on
+             * blocks whose regime the page-table walk cannot see: the spin test's one-
+             * instruction block at 0x40000010 reads as unreadable, which is the same
+             * reason the entry hook's words= printed deadbeef in stage1.
+             */
+            mboot_s1_sigreadfail++;
+            fprintf(stderr, "S1TB sig: cannot read %u bytes of the block being translated "
+                    "at %" VADDR_PRIx " (%d of 3 such reports)\n",
+                    n, pc, mboot_s1_sigreadfail);
+            fflush(stderr);
+        }
+    }
+
     for (i = 0; i < mboot_s1_nwatch; i++) {
         vaddr a = mboot_s1_in_block(mboot_s1_watch[i], pc, size);
         uint32_t w[4] = { 0, 0, 0, 0 };
