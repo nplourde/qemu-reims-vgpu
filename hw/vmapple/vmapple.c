@@ -674,16 +674,20 @@ static uint8_t *vmapple_ram(VMAppleMachineState *vms, uint64_t pa,
  * "hvc #0; cbnz x0, .". Take out the spins: the kernel then runs on the
  * firmware's keys, as macOS 13's does.
  */
-static void vmapple_skip_pac_waits(uint8_t *mem, uint64_t size)
+static unsigned vmapple_skip_pac_waits(uint8_t *mem, uint64_t size)
 {
+    unsigned sites = 0;
+
     for (uint64_t off = 4; off + 4 <= size; off += 4) {
         if (ldl_le_p(mem + off) == 0xb5000000 &&      /* cbnz x0, . */
             ldl_le_p(mem + off - 4) == 0xd4000002) {  /* hvc #0 */
             stl_le_p(mem + off, 0xd503201f);          /* nop */
             flush_idcache_range((uintptr_t)mem + off, (uintptr_t)mem + off,
                                 4);
+            sites++;
         }
     }
+    return sites;
 }
 
 /*
@@ -715,7 +719,7 @@ static const struct QEMU_PACKED {
  * in the zeroes that pad the tree to its last 16 KiB page, and cover it with
  * the tree's length in the boot arguments.
  */
-static void vmapple_no_sep(VMAppleMachineState *vms, uint8_t *args)
+static const char *vmapple_no_sep(VMAppleMachineState *vms, uint8_t *args)
 {
     /* deviceTreeP - virtBase + physBase, and deviceTreeLength */
     uint64_t pa = ldq_le_p(args + 0x60) - ldq_le_p(args + 8) +
@@ -726,30 +730,36 @@ static void vmapple_no_sep(VMAppleMachineState *vms, uint8_t *args)
     uint8_t *dt = vmapple_ram(vms, pa, room);
 
     if (!dt) {
-        return;
+        return "the boot arguments' tree span is not RAM this machine has";
     }
     /* The tree's end: its nodes come in order, each before its children */
     for (nodes = 1; nodes; nodes--) {
         if (end + 8 > len) {
-            return;
+            return "the tree's own node walk runs off its length";
         }
         props = ldl_le_p(dt + end);
         nodes += ldl_le_p(dt + end + 4);
         for (end += 8; props; props--) {
             if (end + 36 > len) {
-                return;
+                return "the tree's own node walk stops on a property";
             }
             end += 36 + ROUND_UP(ldl_le_p(dt + end + 32) & INT32_MAX, 4);
         }
     }
-    if (end + size > room || !buffer_is_zero(dt + end, size) ||
-        memmem(dt, end, &vmapple_filesystems.name,
+    if (end + size > room) {
+        return "the zeroes past the tree are too small for the node";
+    }
+    if (!buffer_is_zero(dt + end, size)) {
+        return "the space past the tree is not free: something is already there";
+    }
+    if (memmem(dt, end, &vmapple_filesystems.name,
                sizeof(vmapple_filesystems.name))) {
-        return;
+        return "the tree already has a /filesystems node";
     }
     memcpy(dt + end, &vmapple_filesystems, size);
     stl_le_p(dt + 4, ldl_le_p(dt + 4) + 1);
     stl_le_p(args + 0x68, MAX(len, end + size));
+    return NULL;
 }
 
 /*
@@ -2909,11 +2919,64 @@ static void vmapple_handoff_poll(void *opaque)
         return;
     }
 
-    vmapple_no_sep(vms, args);
+    /* The catch has to be worth reading about, and it has to be worth acting
+     * on. Run 385 is the first TCG run of this machine where the test came
+     * true: the boot arguments it read gave a device tree at gpa 0x777f0000
+     * 556512 bytes long, and the NVRAM pass then found the store and the
+     * geometry records inside that span. Run 383's test came true too and gave
+     * a tree at gpa 0x27d01caa0 that is 1075454248 bytes long: x0 pointing at
+     * something that merely reads as version 2, with pc inside the resulting
+     * [base, top). Same test, one real and one false, and acting on the false
+     * one hands vmapple_skip_pac_waits() a gigabyte of memory that is not the
+     * kernel to poke nops into, and vmapple_no_sep() a tree to write a
+     * /filesystems node into. So print the numbers and refuse the ones that
+     * cannot be this machine's. A refusal re-arms the timer and asks again:
+     * "one hand-off per boot" describes the real hand-off and says nothing
+     * about where a false one leaves the search. And ask each patch what it
+     * decided - vmapple_no_sep() has five ways out and printed nothing from any
+     * of them, which is why a graft that never landed looked like a pass that
+     * never ran. */
+    {
+        uint64_t ram_base = vms->memmap[VMAPPLE_MEM].base;
+        uint64_t ram_top = ram_base + MACHINE(vms)->ram_size;
+        uint64_t dtp = ldq_le_p(args + 0x60) - ldq_le_p(args + 8) +
+                       ldq_le_p(args + 16);
+        uint64_t dtl = ldl_le_p(args + 0x68);
+        const char *why;
+        unsigned sites;
+
+        if (base < ram_base || top > ram_top || top <= base ||
+            top - base > MACHINE(vms)->ram_size ||
+            dtp < ram_base || dtp + dtl > ram_top || dtl >= 16 * MiB) {
+            warn_report("vmapple: hand-off poll #%llu: CPU %d passes the test on"
+                        " numbers that cannot be this machine's kernel: kernel"
+                        " [0x%" PRIx64 ", 0x%" PRIx64 ") is %" PRIu64 " MiB and"
+                        " the device tree would be gpa 0x%" PRIx64 " of %" PRIu64
+                        " bytes, in RAM 0x%" PRIx64 "..0x%" PRIx64 ": not"
+                        " patching, and asking again",
+                        (unsigned long long)polls, cs->cpu_index, base, top,
+                        (uint64_t)((top - base) / MiB), dtp, dtl,
+                        ram_base, ram_top);
+            timer_mod(vms->handoff, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) +
+                      VMAPPLE_HANDOFF_POLL_MS);
+            return;
+        }
+        warn_report("vmapple: hand-off caught at poll #%llu: CPU %d pc=0x%" PRIx64
+                    " kernel [0x%" PRIx64 ", 0x%" PRIx64 ") boot_args at guest"
+                    " 0x%" PRIx64 ", device tree gpa 0x%" PRIx64 " (%" PRIu64
+                    " bytes)",
+                    (unsigned long long)polls, cs->cpu_index, env->pc, base, top,
+                    env->xregs[0], dtp, (uint64_t)dtl);
+        why = vmapple_no_sep(vms, args);
+        sites = vmapple_skip_pac_waits(kernel, top - base);
+        warn_report("vmapple: hand-off: /filesystems DoNotUseSEP %s; the"
+                    " paravirtualized spin waits: %u site(s) turned to nop",
+                    why ? why : "grafted", sites);
+    }
+
     vmapple_nvram_boot_tree(args);
     vmapple_ncm_self_configure(NULL);
     vmapple_nvram_geometry();
-    vmapple_skip_pac_waits(kernel, top - base);
 
     /* One hand-off per boot: the firmware asks once, and does not again. */
 }
