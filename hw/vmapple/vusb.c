@@ -365,6 +365,21 @@ static void vusb_ncm_scan_fire(void *opaque)
 
     bool live = false;
     int renamed = vmapple_ncm_self_configure(&live);
+    bool cfg_live = false;
+    int configured = vmapple_usb_configuration(&cfg_live);
+
+    /* Which USB device configuration the guest builds is a property too, and it
+     * is asked for on the same schedule. It keeps scanning even once the NCM
+     * rename reports its live copy: for a *booted* guest the copy of the tree it
+     * reads is not necessarily the span the ramdisk-era rename called live, and
+     * the guest builds its USB interfaces afresh each time it latches the link,
+     * so a later copy can still be the one that matters. */
+    if (configured) {
+        warn_report("vmapple-vusb: %d device-tree %s record%s set this pass; "
+                    "the guest's USB device builds its interfaces from that name",
+                    configured, "configuration-string",
+                    configured == 1 ? "" : "s");
+    }
 
     if (vusb_nvram_passes < (live ? 2 : 1)) {
         vusb_nvram_passes++;
@@ -383,7 +398,13 @@ static void vusb_ncm_scan_fire(void *opaque)
                     "the running kernel reads: that is the one that can bring "
                     "the NCM link up", renamed);
     }
-    if (!live && d->ncm_scan_tries > 1) {
+    if (live && cfg_live) {
+        warn_report("vmapple-vusb: a configuration-string copy in that same "
+                    "span was rewritten too: what the guest presents next time "
+                    "it latches the link follows the new name");
+    }
+    if ((!live || (getenv("MBOOT_ADT_CONFIGURATION") && !cfg_live)) &&
+        d->ncm_scan_tries > 1) {
         d->ncm_scan_tries--;
         timer_mod(d->ncm_scan, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) +
                   VUSB_NCM_SCAN_GAP_MS);
@@ -417,7 +438,11 @@ static void vusb_link_frame(VMAppleVUSBState *d, uint8_t kind, uint8_t subtype,
             return;
         }
         vusb_scan_for_ncm_property = false;
-        d->ncm_scan_tries = VUSB_NCM_SCAN_TRIES;
+        /* A running install reads its tree copies later than a ramdisk does,
+         * and the guest's USB function comes up whenever it feels like: with
+         * MBOOT_ADT_CONFIGURATION set, ask three times as long. */
+        d->ncm_scan_tries = getenv("MBOOT_ADT_CONFIGURATION") ?
+                            VUSB_NCM_SCAN_TRIES * 3 : VUSB_NCM_SCAN_TRIES;
         if (delay <= 0) {
             vusb_ncm_scan_fire(d);
             return;

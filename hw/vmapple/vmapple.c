@@ -15,6 +15,7 @@
  */
 
 #include "qemu/osdep.h"
+#include <sys/time.h>
 #include "qemu/bitops.h"
 #include "qemu/cacheflush.h"
 #include "qemu/cutils.h"
@@ -875,6 +876,266 @@ int vmapple_ncm_self_configure(bool *live)
                     "in", qemu_clock_get_ms(QEMU_CLOCK_REALTIME) - started,
                     VMAPPLE_NCM_NEED);
     }
+    return patched;
+}
+
+/*
+ * Which USB device *configuration* the guest's USB device stack builds.
+ *
+ * The property is `configuration-string`, and its value is a key into
+ * /System/Library/AppleUSBDevice/USBDeviceConfiguration.plist, which every
+ * Apple system image carries: the value names a list of interface drivers, and
+ * the guest presents exactly those interfaces on its USB device port. That is
+ * not an inference from the plist alone. `ncmAuxBringup` is
+ * [AppleUSBNCMControl, AppleUSBNCMData, AppleUSBNCMControlAux,
+ * AppleUSBNCMDataAux], and a booted guest on this machine presented exactly
+ * that: two CDC control/data pairs, with the union descriptors 0->1 and 2->3
+ * and mtu 1514 (docs/RESTORE-ATTEMPT.md, runs 412 and 413 read the descriptor
+ * off the wire). The same 14-byte value is in Apple's own device trees for
+ * other platforms - it is in DeviceTree.j314cap.im4p three times - so it is a
+ * platform default, not something this emulator chose.
+ *
+ * What `standardBringup` names is [AppleUSBMux] and what `muxNcmAux` names is
+ * [AppleUSBMux, AppleUSBNCMControlAux, AppleUSBNCMDataAux]. AppleUSBMux is the
+ * interface the restore's property bridge runs over, and no run of this project
+ * has ever seen it on a *booted* guest's port: the restore saw it because the
+ * ramdisk's bring-up selects a mux configuration, and a running install selects
+ * the one its device tree names. So the value of this one property is the
+ * difference between a running system with no host-side channel and a running
+ * system that answers lockdown - and it is a property record in RAM, which is
+ * what the NCM rename above already showed how to change.
+ *
+ * The record's length word is deliberately not touched: the value area is 14
+ * bytes and the new string is written NUL-terminated inside it, so the record
+ * keeps its size and every later record stays where the tree's own walk puts
+ * it. A reader that trims trailing NULs (strcmp, a plist string) sees the new
+ * name; a reader that compares the field by length would see the padding, which
+ * is why the log below says what it left alone.
+ *
+ * MBOOT_ADT_CONFIGURATION=<name> asks for that value; without it nothing here
+ * runs, so existing behaviour is unchanged. MBOOT_ADT_CONFIGURATION_FROM narrows
+ * which copies are rewritten (default: the platform's own value), which is also
+ * what makes the pass idempotent.
+ */
+#define VMAPPLE_USBCFG_NAME "configuration-string"
+#define VMAPPLE_USBCFG_DEFAULT_FROM "ncmAuxBringup"
+
+/* Wall clock, in the same shape hw/vmapple/virtio-usb.c stamps its lines with.
+ * The device-tree pass and the vUSB link have to be ordered against each other -
+ * which came first, the rewrite of a record or the guest's descriptor read - and
+ * QEMU's own prefix carries no time of day. Run 418 could only bracket its
+ * rewrites ("between 10:11:59 and the end of the log") because the pass's lines
+ * were the unstamped ones. */
+static const char *vmapple_wall_stamp(void)
+{
+    /* 32, not the 16 hw/vmapple/virtio-usb.c uses: gcc's truncation analysis sees
+     * the tm fields as ints and warns that "[%02d:%02d:%02d.%03d]" may not fit in
+     * 16, which is true of a struct tm read out of range and pointless to argue. */
+    static char buf[32];
+    struct timeval tv;
+    struct tm tm;
+
+    gettimeofday(&tv, NULL);
+    localtime_r(&tv.tv_sec, &tm);
+    snprintf(buf, sizeof(buf), "[%02d:%02d:%02d.%03d]",
+             tm.tm_hour, tm.tm_min, tm.tm_sec, (int)tv.tv_usec / 1000);
+    return buf;
+}
+
+/* Is a guest physical address in the span that the running kernel's own copy of the
+ * tree has been seen in? The second of the two spans is that one, and `*live` tells
+ * a caller whether it is worth waiting for another pass. */
+static bool vmapple_adt_live_span(uint64_t gpa)
+{
+    int n = G_N_ELEMENTS(vmapple_ncm_where) - 1;
+
+    return gpa >= vmapple_ncm_where[n].from && gpa < vmapple_ncm_where[n].to;
+}
+
+/* The addresses at which this pass has located a `configuration-string` record
+ * since the boot began.
+ *
+ * A full sweep of the two spans costs the main loop 119-386 ms. Run 420 armed 180 of
+ * them two seconds apart, and its trace holds no virtio-usb status or queue event at
+ * all where run 419 - same binary but for the stamps, same guest, ten-second gap -
+ * holds 4 and 36; the guest went on the bus three times in 420 and answered none of
+ * the 105 requests the child sent (logs/vusb-link-counts-runs412-420.txt). Run 420
+ * also attached its child at 100 s rather than 230 s, and a bus reset from a host
+ * that arrives before the guest's device function is listening is its own way to
+ * lose the link, so which of the two costs the queue events is not settled by those
+ * runs. What is settled is the cost: a sweep is a third of a second of main loop,
+ * three hundred and ten times a sweep minute, and a re-check of located records is a
+ * memcmp and a length word each. So a sweep runs when there is nothing remembered and
+ * every VMAPPLE_ADT_FULL_EVERY passes after that, and what runs in between is the
+ * re-check. */
+#define VMAPPLE_ADT_HOT 24
+#define VMAPPLE_ADT_FULL_EVERY 30
+static uint64_t vmapple_adt_hot[VMAPPLE_ADT_HOT];
+static int vmapple_adt_hot_n;
+static int vmapple_adt_pass;
+
+static void vmapple_adt_hot_add(uint64_t gpa)
+{
+    int i;
+
+    for (i = 0; i < vmapple_adt_hot_n; i++) {
+        if (vmapple_adt_hot[i] == gpa) {
+            return;
+        }
+    }
+    if (vmapple_adt_hot_n < VMAPPLE_ADT_HOT) {
+        vmapple_adt_hot[vmapple_adt_hot_n++] = gpa;
+        return;
+    }
+    warn_report("%s vmapple: the located-record list is full at %d, so the copy at "
+                "gpa 0x%" PRIx64 " is not remembered between passes and will only "
+                "be re-checked on a full sweep", vmapple_wall_stamp(),
+                VMAPPLE_ADT_HOT, gpa);
+}
+
+/* One located record: read the length word, compare the current value with `from`,
+ * and set it to `want` where it stands. Returns 1 when the value was set this call,
+ * 0 when it was left alone, and -1 when no padded record name sits at that address
+ * any more - which is how a tree copy that has gone away leaves the list, and the
+ * reason run 419's 0x77e679f0, seen on 23 passes, stopped being reported entirely. */
+static int vmapple_adt_record(VMAppleMachineState *vms, uint64_t gpa,
+                              const char *want, const char *from)
+{
+    static const char name32[32] = VMAPPLE_USBCFG_NAME;
+    uint8_t *ram = vmapple_ram(vms, gpa, sizeof name32 + 4 + 64);
+    uint32_t len;
+    char *val;
+
+    if (!ram || memcmp(ram, name32, sizeof name32)) {
+        return -1;
+    }
+    len = ldl_le_p(ram + sizeof name32) & INT32_MAX;
+    val = (char *) (ram + sizeof name32 + 4);
+    if (len < 4 || len > 64) {
+        warn_report("%s vmapple: a padded %s record at gpa 0x%" PRIx64 " carries a "
+                    "length word of 0x%08x, which is not a value this pass can "
+                    "read", vmapple_wall_stamp(), VMAPPLE_USBCFG_NAME, gpa, len);
+        return 0;
+    }
+    if (strncmp(val, from, strlen(from))) {
+        warn_report("%s vmapple: the %s record at gpa 0x%" PRIx64 " says \"%.*s\", "
+                    "not \"%s\": left alone", vmapple_wall_stamp(),
+                    VMAPPLE_USBCFG_NAME, gpa, (int) len, val, from);
+        return 0;
+    }
+    memset(val, 0, len);
+    memcpy(val, want, strlen(want));
+    warn_report("%s vmapple: the %s record at gpa 0x%" PRIx64 " now names %s instead "
+                "of %s, in the same value area and with its length word still %u - "
+                "which keeps the record stride at 32 + 4 + %u, so the records after "
+                "it stay where they were. Whether the guest's USB device reads this "
+                "copy is a separate question; runs 417, 418 and 419 answered it no "
+                "for the copies at the addresses those runs found",
+                vmapple_wall_stamp(), VMAPPLE_USBCFG_NAME, gpa, want, from, len,
+                (uint32_t) ROUND_UP(len, 4));
+    return 1;
+}
+
+int vmapple_usb_configuration(bool *live)
+{
+    VMAppleMachineState *vms = VMAPPLE_MACHINE(qdev_get_machine());
+    const char *want = getenv("MBOOT_ADT_CONFIGURATION");
+    const char *from = getenv("MBOOT_ADT_CONFIGURATION_FROM") ?: VMAPPLE_USBCFG_DEFAULT_FROM;
+    const char *every_s = getenv("MBOOT_ADT_FULL_EVERY");
+    static const char name32[32] = VMAPPLE_USBCFG_NAME;
+    bool all = g_str_equal(getenv("MBOOT_NCM_SCAN_ALL") ?: "", "1");
+    uint64_t mem = vms->memmap[VMAPPLE_MEM].base;
+    uint64_t span = MACHINE(vms)->ram_size;
+    int patched = 0, asked = 0, dropped = 0, i;
+    int started = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
+    int last = all ? 1 : G_N_ELEMENTS(vmapple_ncm_where);
+    int every = (every_s && *every_s) ? atoi(every_s) : VMAPPLE_ADT_FULL_EVERY;
+    bool sweep = all || !vmapple_adt_hot_n ||
+                 (every > 0 && (vmapple_adt_pass % every) == 0);
+    char extra[96] = "";
+
+    if (live) {
+        *live = false;
+    }
+    if (!want || !*want) {
+        return 0;
+    }
+    if (strlen(want) + 1 > 14 || strlen(from) + 1 > 14) {
+        warn_report("vmapple: MBOOT_ADT_CONFIGURATION asks for %s over %s, and "
+                    "the value area the record carries is 14 bytes: a longer "
+                    "name would overwrite the next property record, so nothing "
+                    "is changed", want, from);
+        return -1;
+    }
+
+    if (sweep) {
+        for (i = 0; i < last; i++) {
+            uint64_t lo = all ? mem : vmapple_ncm_where[i].from;
+            uint64_t hi = all ? mem + span : vmapple_ncm_where[i].to;
+            uint8_t *ram = vmapple_ram(vms, lo, hi - lo), *hit;
+            uint64_t off = 0;
+
+            if (!ram) {
+                continue;
+            }
+            while ((hit = memmem(ram + off, (hi - lo) - off, name32,
+                                 sizeof name32)) != NULL) {
+                uint64_t at = (hit - ram) + sizeof name32;   /* the length word */
+                uint64_t gpa = lo + (hit - ram);
+                int r;
+
+                off = at;
+                r = vmapple_adt_record(vms, gpa, want, from);
+                if (r < 0) {
+                    continue;
+                }
+                asked++;
+                if (r > 0) {
+                    patched++;
+                    if (live && !all && vmapple_adt_live_span(gpa)) {
+                        *live = true;
+                    }
+                }
+                vmapple_adt_hot_add(gpa);
+            }
+        }
+        vmapple_adt_pass = 0;
+    } else {
+        int keep = 0;
+
+        for (i = 0; i < vmapple_adt_hot_n; i++) {
+            uint64_t gpa = vmapple_adt_hot[i];
+            int r = vmapple_adt_record(vms, gpa, want, from);
+
+            if (r < 0) {
+                dropped++;
+                continue;
+            }
+            asked++;
+            if (r > 0) {
+                patched++;
+                if (live && !all && vmapple_adt_live_span(gpa)) {
+                    *live = true;
+                }
+            }
+            vmapple_adt_hot[keep++] = gpa;
+        }
+        vmapple_adt_hot_n = keep;
+    }
+    vmapple_adt_pass++;
+    if (dropped) {
+        snprintf(extra, sizeof extra,
+                 ", and %d located record(s) no longer hold the name at that "
+                 "address and left the list", dropped);
+    }
+
+    warn_report("%s vmapple: %s - %d %s record%s in the searched spans, %d of them "
+                "set to %s, in %" PRId64 " ms%s%s", vmapple_wall_stamp(),
+                sweep ? "full sweep of the spans" : "re-check of located records",
+                asked, VMAPPLE_USBCFG_NAME, asked == 1 ? "" : "s", patched, want,
+                qemu_clock_get_ms(QEMU_CLOCK_REALTIME) - started,
+                asked ? "" : ": the tree copies have not been built yet, or are "
+                          "outside the spans searched", extra);
     return patched;
 }
 
@@ -2976,11 +3237,85 @@ static void vmapple_handoff_poll(void *opaque)
 
     vmapple_nvram_boot_tree(args);
     vmapple_ncm_self_configure(NULL);
+    vmapple_usb_configuration(NULL);
     vmapple_nvram_geometry();
 
     /* One hand-off per boot: the firmware asks once, and does not again. */
 }
 #endif /* !CONFIG_HVF */
+
+/*
+ * The pass that names the guest's USB device configuration, on the machine's own
+ * clock.
+ *
+ * vmapple_usb_configuration() is called at the hand-off and from the vUSB
+ * device's scan timer - but that timer is armed by a word from the restore
+ * bridge (vusb_link_frame, the host event that says the ramdisk has just gone
+ * across), so in a boot of an installed system, where no bridge is attached, the
+ * property is never rewritten and the guest keeps presenting the platform
+ * default. Run 416 showed exactly that: MBOOT_ADT_CONFIGURATION=muxNcmAux in the
+ * process environment, the pass never reached the tree, and the descriptor on the
+ * wire was run 413's byte for byte.
+ *
+ * So the machine asks on its own, on the real clock rather than the guest's: the
+ * guest's clock runs about 41.7x this machine's (logs/guest-clock-runs384-388.txt),
+ * so a virtual-time gap of five seconds is a fifth of a second here, which is not
+ * what a gap is for. Each pass costs a few hundred ms with the main loop held -
+ * the spans searched are 5 MiB and 64 MiB - which is why the gap is ten seconds
+ * and the whole thing stops after eight minutes' worth of tries, which is how
+ * long this boot takes to present its USB function (run 413: the function answered at
+ * 300 s, having come up on the link at about 4.5 min). It does not stop
+ * on a success: the guest re-presents its USB function whenever it latches the
+ * link (run 414, about every twenty seconds), and a later copy of the tree is
+ * still a copy.
+ */
+#define VMAPPLE_ADT_FIRST_MS 20000
+#define VMAPPLE_ADT_GAP_MS 10000
+#define VMAPPLE_ADT_TRIES 48
+
+/* Overridable, because the two questions this pass can be asked are different
+ * and want different schedules. To change what the guest presents, it has to run
+ * early and often. To ask where the copies are, it has to run once, late, after
+ * the guest has built everything - with MBOOT_NCM_SCAN_ALL=1, which is the slow
+ * search of all of guest RAM and holds the main loop for 30-37 s, so it is a
+ * question and not a habit. MBOOT_ADT_FIRST_S / _GAP_S / _TRIES, in seconds. */
+static int vmapple_adt_env_s(const char *name, int def_s)
+{
+    const char *e = getenv(name);
+
+    if (e && *e) {
+        int v = atoi(e);
+
+        if (v > 0) {
+            return v;
+        }
+    }
+    return def_s;
+}
+
+static QEMUTimer *vmapple_adt_timer;
+static int vmapple_adt_tries;
+
+static void vmapple_adt_timer_fire(void *opaque)
+{
+    bool live = false;
+    int set = vmapple_usb_configuration(&live);
+
+    if (set < 0) {
+        return;             /* asked for a name that will not fit: say it once */
+    }
+    if (--vmapple_adt_tries > 0) {
+        timer_mod(vmapple_adt_timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) +
+                  vmapple_adt_env_s("MBOOT_ADT_GAP_S",
+                                    VMAPPLE_ADT_GAP_MS / 1000) * 1000);
+    } else {
+        warn_report("vmapple: the device-tree configuration pass stops here; if "
+                    "the guest's USB device is still presenting the value it "
+                    "started with, the copy it reads is outside the spans this "
+                    "pass searches (MBOOT_NCM_SCAN_ALL=1 is the slow way to "
+                    "find it)");
+    }
+}
 
 static void vmapple_reset(void *opaque)
 {
@@ -2996,6 +3331,41 @@ static void vmapple_reset(void *opaque)
 #else
     timer_mod(vms->handoff, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) +
               VMAPPLE_HANDOFF_POLL_MS);
+    if (getenv("MBOOT_ADT_CONFIGURATION") && getenv("MBOOT_ADT_CONFIGURATION_OFF")
+        == NULL) {
+        int first = vmapple_adt_env_s("MBOOT_ADT_FIRST_S",
+                                      VMAPPLE_ADT_FIRST_MS / 1000);
+        int gap = vmapple_adt_env_s("MBOOT_ADT_GAP_S", VMAPPLE_ADT_GAP_MS / 1000);
+        const char *t = getenv("MBOOT_ADT_TRIES");
+        const char *e2 = getenv("MBOOT_ADT_FULL_EVERY");
+
+        vmapple_adt_tries = (t && *t && atoi(t) > 0) ? atoi(t) : VMAPPLE_ADT_TRIES;
+        if (!vmapple_adt_timer) {
+            vmapple_adt_timer = timer_new_ms(QEMU_CLOCK_REALTIME,
+                                             vmapple_adt_timer_fire, NULL);
+        }
+        timer_del(vmapple_adt_timer);
+        timer_mod(vmapple_adt_timer,
+                  qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + first * 1000);
+        warn_report("vmapple: on reset, arming the device-tree "
+                    "configuration-string pass: %d tries, first at %d s and %d s "
+                    "apart on the real clock, asking for the name %s, searching "
+                    "%s. Only the first try and then every %d tries search the "
+                    "spans, and every %d s of wall clock after that; the tries in "
+                    "between re-check the records already located, because a span "
+                    "sweep costs 119-386 ms of the main loop and that is a thing to "
+                    "know before choosing a cadence: run 420 swept every 2 s and "
+                    "its trace has no virtio-usb queue event at all where run 419 "
+                    "at 10 s had 36, though 420 also attached its child earlier, "
+                    "so the cadence is not proven guilty on its own",
+                    vmapple_adt_tries, first, gap,
+                    getenv("MBOOT_ADT_CONFIGURATION"),
+                    g_str_equal(getenv("MBOOT_NCM_SCAN_ALL") ?: "", "1") ?
+                    "all of guest RAM" : "the two spans a tree copy has been "
+                    "seen in",
+                    (e2 && *e2) ? atoi(e2) : VMAPPLE_ADT_FULL_EVERY,
+                    gap * ((e2 && *e2) ? atoi(e2) : VMAPPLE_ADT_FULL_EVERY));
+    }
 #endif
 }
 

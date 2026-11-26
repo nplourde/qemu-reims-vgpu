@@ -28,6 +28,15 @@
  * them was the copy the running kernel reads (hw/vmapple/vmapple.c). */
 int vmapple_ncm_self_configure(bool *live);
 
+/* Rewrites the value of the device tree's `configuration-string` property in
+ * the copies of the tree that live in RAM, which is what names the list of
+ * interface drivers the guest's USB device builds: see the block above the
+ * NVRAM geometry pass for what the names mean and why the length word is left
+ * alone. Returns how many copies were set, and through live whether one was in
+ * the span the NCM rename calls the live one. With no MBOOT_ADT_CONFIGURATION
+ * in the environment it does nothing at all. */
+int vmapple_usb_configuration(bool *live);
+
 /* What the device-tree copies the kernel can read say about NVRAM: logs the
  * length and value each nvram-bank-* record carries, and with MBOOT_NVRAM_FIX=1
  * replaces a zero value with the geometry the store needs. See vmapple.c. */
