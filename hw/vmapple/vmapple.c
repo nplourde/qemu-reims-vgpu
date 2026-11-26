@@ -1129,10 +1129,19 @@ int vmapple_usb_configuration(bool *live)
                  "address and left the list", dropped);
     }
 
-    warn_report("%s vmapple: %s - %d %s record%s in the searched spans, %d of them "
-                "set to %s, in %" PRId64 " ms%s%s", vmapple_wall_stamp(),
+    /* "N of them set to X" was misleading in practice, and run 421 caught it by
+     * being read wrong rather than by being measured wrong: 711 of its summaries
+     * said "0 of them set to muxNcmAux" while the per-record lines above them said
+     * the record already says muxNcmAux and was left alone. A zero there is the
+     * success case, and a summary that reads like a failure gets acted on. So the
+     * two kinds of zero are named: newly written this pass, and already naming the
+     * wanted value. */
+    warn_report("%s vmapple: %s - %d %s record%s in the searched spans: %d newly "
+                "set to %s, %d already naming it, in %" PRId64 " ms%s%s",
+                vmapple_wall_stamp(),
                 sweep ? "full sweep of the spans" : "re-check of located records",
                 asked, VMAPPLE_USBCFG_NAME, asked == 1 ? "" : "s", patched, want,
+                asked - patched,
                 qemu_clock_get_ms(QEMU_CLOCK_REALTIME) - started,
                 asked ? "" : ": the tree copies have not been built yet, or are "
                           "outside the spans searched", extra);
