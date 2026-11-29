@@ -308,7 +308,17 @@ static bool create_cfg(VMAppleMachineState *vms, MemoryRegion *mem,
     if (vms->cfg_window > VMAPPLE_CONFIG_WINDOW_DEFAULT) {
         uint64_t tail = vms->cfg_window - VMAPPLE_CONFIG_WINDOW_DEFAULT;
 
-        memory_region_init_ram(&vms->cfg_tail_mr, OBJECT(vms),
+        /*
+         * owner NULL, deliberately: this QEMU's memory_region_register_ram()
+         * casts the owner with DEVICE(), so a machine is not an acceptable
+         * owner (measured: passing OBJECT(vms) aborts at qdev.h:78 with
+         * "Object ... is not an instance of type device", and the run dies
+         * before the guest runs a single instruction). NULL is the documented
+         * alternative, the one vmstate_register_ram_global() itself passes, and
+         * it says what is true here: no device owns this RAM, the machine put
+         * it in the address space.
+         */
+        memory_region_init_ram(&vms->cfg_tail_mr, NULL,
                                "vmapple.cfg.tail", tail, &error_fatal);
         memory_region_add_subregion(mem,
             vms->memmap[VMAPPLE_CONFIG].base + VMAPPLE_CONFIG_WINDOW_DEFAULT,
