@@ -10265,6 +10265,30 @@ static void arm_cpu_do_interrupt_aarch64(CPUState *cs)
                                             "exceptions so far; SVC/IRQ/FIQ filtered, "
                                             "MBOOT_EXC_LOG_ALL=1 includes them)",
                                             mboot_exc_seen)) : "");
+            /*
+             * For an abort, the syndrome and the faulting address are not enough:
+             * the reader has to be able to walk the guest's own translation tables
+             * and say which descriptor was missing. Without the base addresses and
+             * the geometry, "translation fault at level 2" is a claim about a walk
+             * nobody can re-run. Printed only for the abort records, since a booted
+             * kernel takes these tens of thousands of times and the tables are its
+             * business, not the firmware's.
+             */
+            if (cs->exception_index == EXCP_DATA_ABORT ||
+                cs->exception_index == EXCP_PREFETCH_ABORT) {
+                warn_report("exc-map: cpu %d from EL%u sctlr_el1 0x%010" PRIx64
+                            " tcr_el1 0x%016" PRIx64 " ttbr0_el1 0x%016" PRIx64
+                            " ttbr1_el1 0x%016" PRIx64 " sctlr_el2 0x%08" PRIx64
+                            " tcr_el2 0x%016" PRIx64 " ttbr0_el2 0x%016" PRIx64
+                            " vttbr_el2 0x%016" PRIx64,
+                            cs->cpu_index, cur_el,
+                            env->cp15.sctlr_el[1], env->cp15.tcr_el[1],
+                            env->cp15.ttbr0_el[1] & 0xffffffffffffULL,
+                            env->cp15.ttbr1_el[1] & 0xffffffffffffULL,
+                            env->cp15.sctlr_el[2], env->cp15.tcr_el[2],
+                            env->cp15.ttbr0_el[2] & 0xffffffffffffULL,
+                            env->cp15.vttbr_el2 & 0xffffffffffffULL);
+            }
         }
         mboot_exc_done:;
     }

@@ -8,6 +8,7 @@
 
 #include "qemu/osdep.h"
 #include "qemu/log.h"
+#include "qemu/error-report.h"
 #include "qemu/range.h"
 #include "qemu/main-loop.h"
 #include "exec/page-protection.h"
@@ -1953,14 +1954,15 @@ static bool get_phys_addr_lpae(CPUARMState *env, S1Translate *ptw,
     uint32_t tableattrs;
     uint64_t page_size;
     uint64_t attrs;
-    int32_t stride;
-    int addrsize, inputsize, outputsize;
+    int32_t stride = -1;   /* -1 so the fault print below cannot read garbage */
+    int addrsize = 0, inputsize = 0, outputsize = 0;
     uint64_t tcr = regime_tcr(env, mmu_idx);
     int ap, prot;
     uint32_t el = regime_el(mmu_idx);
     uint64_t descaddrmask;
+    hwaddr mboot_desc_at = 0;   /* address of the descriptor of the level being read */
     bool aarch64 = arm_el_is_aa64(env, el);
-    uint64_t descriptor, new_descriptor;
+    uint64_t descriptor = 0, new_descriptor = 0;
     ARMSecuritySpace out_space;
     bool device;
 
@@ -2148,6 +2150,7 @@ static bool get_phys_addr_lpae(CPUARMState *env, S1Translate *ptw,
  next_level:
     descaddr |= (address >> (stride * (4 - level))) & indexmask;
     descaddr &= ~7ULL;
+    mboot_desc_at = descaddr;
 
     /*
      * Process the NSTable bit from the previous level.  This changes
@@ -2537,6 +2540,66 @@ static bool get_phys_addr_lpae(CPUARMState *env, S1Translate *ptw,
         fi->stage2 = regime_is_stage2(mmu_idx);
     }
     fi->s1ns = fault_s1ns(ptw->cur_space, mmu_idx);
+
+    /*
+     * "Translation fault at level 2" is a claim about one 8-byte descriptor, and the
+     * syndrome alone does not say which one. So name it: the physical address of the
+     * descriptor this walk read, the value it held, the level, the geometry that picked
+     * the level, and the TTBR the walk started from. With those, the descriptors can be
+     * re-read from the guest's RAM by a separate program and the walk re-run by hand -
+     * which is the only way to tell whether the guest's tables are wrong or this walk is.
+     *
+     * Gated, and gated twice. MBOOT_PTW_LOG=<count> caps it. The VA bound defaults to
+     * 0x2000000 and MBOOT_PTW_LOG_VA=<hex> replaces it, because the accesses under
+     * investigation are in the low 32 MiB: that is where an EL0 arena of the shape
+     * iBootStage2 builds sits. Above that bound sit both a booted XNU (nineteen thousand
+     * demand pages at 0xfffffe.. and friends across a 14.6.1 restore) and iBootStage1/2's
+     * own image pages (0x7012c000, 0xe8a90000 and friends, twenty-four of them in run 453,
+     * which spent the whole budget before the interesting walk happened), so an unfiltered
+     * budget gets spent on work that is not the question. MBOOT_PTW_LOG_ALL=1 drops it.
+     *
+     * The geometry fields are printed as this walker computed them - granule in bits from
+     * arm_granule_bits(), the output-address support, which TTBR was selected - rather than
+     * only as the raw TCR, because decoding a TCR by hand and getting a field position wrong
+     * is exactly how a wrong walk would be reported as a finding about the guest.
+     */
+    {
+        static int mboot_ptw_logged = -1;
+        static int mboot_ptw_want = 0;
+        static int mboot_ptw_all = 0;
+        static uint64_t mboot_ptw_va = 0x2000000ULL;
+        static const char *const mboot_ftype[] = {
+            "None", "AccessFlag", "Alignment", "Background", "Domain", "Permission",
+            "Translation", "AddressSize", "SyncExternal", "SyncExternalOnWalk",
+        };
+
+        if (mboot_ptw_logged < 0) {
+            const char *e = getenv("MBOOT_PTW_LOG");
+            mboot_ptw_logged = 0;
+            mboot_ptw_want = e ? atoi(e) : 0;
+            mboot_ptw_all = getenv("MBOOT_PTW_LOG_ALL") ? 1 : 0;
+            if (getenv("MBOOT_PTW_LOG_VA")) {
+                mboot_ptw_va = strtoull(getenv("MBOOT_PTW_LOG_VA"), NULL, 0);
+            }
+        }
+        if (mboot_ptw_want > 0 && mboot_ptw_logged < mboot_ptw_want &&
+            (mboot_ptw_all || (el <= 1 && address < mboot_ptw_va))) {
+            mboot_ptw_logged++;
+            warn_report("ptw-fault: va 0x%012" PRIx64 " type %s level %d stage2 %d "
+                        "el %u mmuidx %d gran %d stride %d in %d out %d "
+                        "ttbr 0x%012" PRIx64 " tcr 0x%016" PRIx64
+                        " granbits %d tsz %d sel %d epd %d ds %d ha %d"
+                        " desc@0x%" PRIx64 " = 0x%016" PRIx64,
+                        (uint64_t)address,
+                        (fi->type < (int)ARRAY_SIZE(mboot_ftype) ?
+                         mboot_ftype[fi->type] : "Other"),
+                        fi->level, fi->stage2, el, (int)mmu_idx,
+                        (int)param.gran, stride, inputsize, outputsize,
+                        ttbr, tcr, arm_granule_bits(param.gran), param.tsz,
+                        param.select, param.epd, param.ds, param.ha,
+                        (uint64_t)mboot_desc_at, descriptor);
+        }
+    }
     return false;
 }
 
