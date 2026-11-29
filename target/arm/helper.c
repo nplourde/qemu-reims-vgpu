@@ -10212,6 +10212,63 @@ static void arm_cpu_do_interrupt_aarch64(CPUState *cs)
         }
     }
 
+    /*
+     * mBoot addition: name every exception this guest takes, with the syndrome
+     * and the faulting address - the two words a guest's own synchronous-exception
+     * handler reads (iBootStage2 of macOS 27.2.1 stores them at context +0x350 and
+     * +0x358 and then branches on the exception class). Opt-in through
+     * MBOOT_EXC_LOG=<count>, because a booted kernel takes tens of thousands of
+     * exceptions and an unbounded log is unusable; the record that reaches the
+     * count says so, and nothing further is logged.
+     *
+     * Run 449 measured why a plain count is not enough: iBoot's supervisor-call
+     * interface issues svc #0x13 constantly - 400 consecutive records were all
+     * EXCP_SWI with EC 0x15 - 0x5600_00c5 127 times of those 400, 0x5600_0023 and
+     * 0x5600_0022 56 times each - and the cap filled
+     * long before the fault that panics stage2. So the boring classes are
+     * filtered out by default: EXCP_SWI (a syscall, which is a designed entry,
+     * not a fault), EXCP_IRQ and EXCP_FIQ (timer and vUSB interrupts, which fire
+     * continuously). Set MBOOT_EXC_LOG_ALL=1 to put them back. The limit line
+     * reports how many exceptions were seen in total, so a filtered log cannot
+     * be mistaken for "no exceptions happened".
+     */
+    {
+        static int mboot_exc_logged = -1;
+        static int mboot_exc_want = 0;
+        static int mboot_exc_all = 0;
+        static unsigned long long mboot_exc_seen = 0;
+
+        if (mboot_exc_logged < 0) {
+            const char *e = getenv("MBOOT_EXC_LOG");
+            mboot_exc_logged = 0;
+            mboot_exc_want = e ? atoi(e) : 0;
+            mboot_exc_all = getenv("MBOOT_EXC_LOG_ALL") ? 1 : 0;
+        }
+        mboot_exc_seen++;
+        if (!mboot_exc_all &&
+            (cs->exception_index == EXCP_SWI ||
+             cs->exception_index == EXCP_IRQ ||
+             cs->exception_index == EXCP_FIQ)) {
+            goto mboot_exc_done;
+        }
+        if (mboot_exc_want > 0 && mboot_exc_logged < mboot_exc_want) {
+            mboot_exc_logged++;
+            warn_report("exc: cpu %d idx %d to EL%u from EL%u vector 0x%" PRIx64
+                        " pc 0x%" PRIx64 " esr 0x%08x far 0x%" PRIx64
+                        " fsr 0x%x%s",
+                        cs->cpu_index, cs->exception_index, new_el, cur_el,
+                        (uint64_t)addr, (uint64_t)env->pc,
+                        env->exception.syndrome,
+                        (uint64_t)env->exception.vaddress, env->exception.fsr,
+                        mboot_exc_logged == mboot_exc_want ?
+                            (g_strdup_printf(" (MBOOT_EXC_LOG limit after %llu "
+                                            "exceptions so far; SVC/IRQ/FIQ filtered, "
+                                            "MBOOT_EXC_LOG_ALL=1 includes them)",
+                                            mboot_exc_seen)) : "");
+        }
+        mboot_exc_done:;
+    }
+
     switch (cs->exception_index) {
     case EXCP_GPC:
         qemu_log_mask(CPU_LOG_INT, "...with MFAR 0x%" PRIx64 "\n",
