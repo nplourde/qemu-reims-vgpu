@@ -95,6 +95,16 @@ struct VMAppleMachineState {
     MemoryRegion rtc_select_mr;
     uint64_t rtc_select[8];
     /*
+     * How far the machine answers upward from the RTC-select base. The device
+     * maps VMAPPLE_RTC_SELECT_WINDOW_DEFAULT of that block by itself; this says
+     * whether anything above that is answered too. 27.2.1's iBootStage2 reads a
+     * word at 0x30260000 - 0x1c000 above the base - and nothing here answers it;
+     * docs/RESTORE-ATTEMPT.md 38.14 and 38.15 carry the fault and the
+     * instruction that took it.
+     */
+    uint32_t select_window;
+    MemoryRegion select_tail_mr;
+    /*
      * How much of the address space at VMAPPLE_CONFIG answers as memory. The
      * cfg device maps 0x10000 of it by itself (see create_cfg); this says
      * whether anything above that is answered too.
@@ -250,6 +260,9 @@ static void create_pvpanic(VMAppleMachineState *vms, MemoryRegion *mem)
 
 /* What the cfg device maps on its own: hw/vmapple/cfg.c's VMAPPLE_CFG_SIZE. */
 #define VMAPPLE_CONFIG_WINDOW_DEFAULT 0x10000
+/* How much of the rtc-select block the device itself maps; see
+ * create_rtc_select(). */
+#define VMAPPLE_RTC_SELECT_WINDOW_DEFAULT 0x4000
 
 static bool create_cfg(VMAppleMachineState *vms, MemoryRegion *mem,
                        Error **errp)
@@ -539,11 +552,56 @@ static const MemoryRegionOps rtc_select_ops = {
 
 static void create_rtc_select(VMAppleMachineState *vms, MemoryRegion *sysmem)
 {
+    hwaddr base = vms->memmap[VMAPPLE_RTC_SELECT].base;
+
     memory_region_init_io(&vms->rtc_select_mr, OBJECT(vms), &rtc_select_ops,
                           vms, "vmapple-rtc-select",
                           vms->memmap[VMAPPLE_RTC_SELECT].size);
-    memory_region_add_subregion(sysmem, vms->memmap[VMAPPLE_RTC_SELECT].base,
-                                &vms->rtc_select_mr);
+    memory_region_add_subregion(sysmem, base, &vms->rtc_select_mr);
+
+    /*
+     * The device answers 0x4000 of a block the guest believes is bigger.
+     * iBootStage2 from 27.2.1 puts 0x30260000 in a register with one mov and
+     * loads a 4-byte tag from it - a tag it compares against 0x63747272, before
+     * reading a small record at 0x30260004 - so it is asking 0x1c000 above a
+     * base this machine answers for 0x4000. Nothing answers that read, which is
+     * a synchronous external abort (esr 0x92000010, DFSC 0x10) and then an
+     * iBoot panic; the machine's own unassigned-access line names the address.
+     *
+     * So say here how far that block answers, and answer the rest with memory.
+     * What belongs at those addresses is not known: neither Apple vma2macosap
+     * device tree, 14.6.1's or 27.2.1's, declares any node with a reg in
+     * 0x3024xxxx-0x3027xxxx at all. A zero-filled window is therefore offered
+     * as an observation and not as a device model - the guest will read tag 0,
+     * fail its compare, and take the branch away from this read. What it does on
+     * that branch is the measurement, and "the fault went away" is not by itself
+     * a result.
+     *
+     * What is deliberately NOT done is widening the device's own region: its ops
+     * index uint64_t rtc_select[8], so an offset of 0x1c000 into a 0x4000 page
+     * backed by eight words would be a hole of another kind. The device page
+     * stays exactly as it was; what lies past it is separate memory, owned by no
+     * device (owner NULL, for the reason recorded under cfg-window).
+     */
+    if (vms->select_window > VMAPPLE_RTC_SELECT_WINDOW_DEFAULT) {
+        uint64_t tail = vms->select_window - VMAPPLE_RTC_SELECT_WINDOW_DEFAULT;
+
+        if (base + vms->select_window > vms->memmap[VMAPPLE_PCIE_ECAM].base) {
+            error_setg(&error_fatal, "select-window 0x%x at 0x%" HWADDR_PRIx
+                       " would reach the PCIe ECAM at 0x%" HWADDR_PRIx,
+                       vms->select_window, base,
+                       vms->memmap[VMAPPLE_PCIE_ECAM].base);
+            return;
+        }
+        memory_region_init_ram(&vms->select_tail_mr, NULL,
+                               "vmapple.rtc-select.tail", tail, &error_fatal);
+        memory_region_add_subregion(sysmem,
+            base + VMAPPLE_RTC_SELECT_WINDOW_DEFAULT, &vms->select_tail_mr);
+        warn_report("vmapple: the rtc-select block at 0x%" HWADDR_PRIx " "
+                    "answers 0x%x bytes, of which 0x%x past the device's own "
+                    "page is backed by memory and reads zero until the guest "
+                    "writes it", base, vms->select_window, (uint32_t) tail);
+    }
 }
 
 static DeviceState *gpio_key_dev;
@@ -3725,6 +3783,14 @@ static void vmapple_instance_init(Object *obj)
         "How many bytes at the config-page base answer as memory: the cfg "
         "device maps 0x10000 of them; anything above that, up to here, is "
         "backed by memory (default 0x10000: just what the device maps)");
+
+    vms->select_window = VMAPPLE_RTC_SELECT_WINDOW_DEFAULT;
+    object_property_add_uint32_ptr(obj, "select-window", &vms->select_window,
+                                   OBJ_PROP_FLAG_READWRITE);
+    object_property_set_description(obj, "select-window",
+        "How many bytes at the rtc-select base answer: the device maps 0x4000 "
+        "of them; anything above that, up to here, is backed by memory reading "
+        "zero (default 0x4000: just what the device maps)");
 }
 
 static void vmapple_instance_finalize(Object *obj)
