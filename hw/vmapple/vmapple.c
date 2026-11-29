@@ -94,6 +94,13 @@ struct VMAppleMachineState {
      */
     MemoryRegion rtc_select_mr;
     uint64_t rtc_select[8];
+    /*
+     * How much of the address space at VMAPPLE_CONFIG answers as memory. The
+     * cfg device maps 0x10000 of it by itself (see create_cfg); this says
+     * whether anything above that is answered too.
+     */
+    uint32_t cfg_window;
+    MemoryRegion cfg_tail_mr;
 };
 
 #define TYPE_VMAPPLE_MACHINE   MACHINE_TYPE_NAME("vmapple")
@@ -241,6 +248,9 @@ static void create_pvpanic(VMAppleMachineState *vms, MemoryRegion *mem)
     sysbus_realize_and_unref(pvpanic, &error_fatal);
 }
 
+/* What the cfg device maps on its own: hw/vmapple/cfg.c's VMAPPLE_CFG_SIZE. */
+#define VMAPPLE_CONFIG_WINDOW_DEFAULT 0x10000
+
 static bool create_cfg(VMAppleMachineState *vms, MemoryRegion *mem,
                        Error **errp)
 {
@@ -263,6 +273,50 @@ static bool create_cfg(VMAppleMachineState *vms, MemoryRegion *mem,
     if (!sysbus_realize_and_unref(cfg, errp)) {
         error_prepend(errp, "Error creating vmapple cfg device: ");
         return false;
+    }
+
+    /*
+     * The guest's own map of this window is bigger than ours. 27.2.1's
+     * iBootStage2 (iBoot-20457.41.3) places an execute-never, EL0-only region
+     * of exactly 1 MiB at this base: it maps the page at the head of that
+     * window and the page at its tail, keeps the tail address in its image (at
+     * guest physical 0x70132ce0: 0x4ffff8, and at 0x70132ce8: 0x500000), and
+     * then writes the last word of it. Our cfg page stops at base + 0x10000,
+     * so that write lands in the hole between the config window and the GIC
+     * distributor. The result is a data abort whose syndrome is a synchronous
+     * external abort (ESR 0x92000050, FSR 0xa10: the translation completed and
+     * the address it produced is what nothing answers), and then a panic. See
+     * docs/RESTORE-ATTEMPT.md for the measurement.
+     *
+     * So say here how far the window answers, and answer the rest of it with
+     * memory. The default, 0x10000, is what every run before this had.
+     */
+    if (vms->cfg_window < VMAPPLE_CONFIG_WINDOW_DEFAULT) {
+        error_setg(errp, "cfg-window 0x%x is smaller than the %d KiB the cfg "
+                   "device maps by itself", vms->cfg_window,
+                   VMAPPLE_CONFIG_WINDOW_DEFAULT / 1024);
+        return false;
+    }
+    if (vms->memmap[VMAPPLE_CONFIG].base + vms->cfg_window >
+        vms->memmap[VMAPPLE_GIC_DIST].base) {
+        error_setg(errp, "cfg-window 0x%x at 0x%" HWADDR_PRIx " would reach the "
+                   "GIC distributor at 0x%" HWADDR_PRIx,
+                   vms->cfg_window, vms->memmap[VMAPPLE_CONFIG].base,
+                   vms->memmap[VMAPPLE_GIC_DIST].base);
+        return false;
+    }
+    if (vms->cfg_window > VMAPPLE_CONFIG_WINDOW_DEFAULT) {
+        uint64_t tail = vms->cfg_window - VMAPPLE_CONFIG_WINDOW_DEFAULT;
+
+        memory_region_init_ram(&vms->cfg_tail_mr, OBJECT(vms),
+                               "vmapple.cfg.tail", tail, &error_fatal);
+        memory_region_add_subregion(mem,
+            vms->memmap[VMAPPLE_CONFIG].base + VMAPPLE_CONFIG_WINDOW_DEFAULT,
+            &vms->cfg_tail_mr);
+        warn_report("vmapple: the config window at 0x%" HWADDR_PRIx " answers "
+                    "0x%x bytes, of which 0x%x past the cfg device's own page "
+                    "is backed by memory", vms->memmap[VMAPPLE_CONFIG].base,
+                    vms->cfg_window, (uint32_t) tail);
     }
 
     return true;
@@ -3653,6 +3707,14 @@ static void vmapple_instance_init(Object *obj)
     object_property_add_uint64_ptr(obj, "uuid", &vms->uuid,
                                    OBJ_PROP_FLAG_READWRITE);
     object_property_set_description(obj, "uuid", "Machine UUID (SDOM)");
+
+    vms->cfg_window = VMAPPLE_CONFIG_WINDOW_DEFAULT;
+    object_property_add_uint32_ptr(obj, "cfg-window", &vms->cfg_window,
+                                   OBJ_PROP_FLAG_READWRITE);
+    object_property_set_description(obj, "cfg-window",
+        "How many bytes at the config-page base answer as memory: the cfg "
+        "device maps 0x10000 of them; anything above that, up to here, is "
+        "backed by memory (default 0x10000: just what the device maps)");
 }
 
 static void vmapple_instance_finalize(Object *obj)
