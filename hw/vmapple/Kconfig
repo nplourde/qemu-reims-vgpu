@@ -28,7 +28,16 @@ config VMAPPLE
     # RAM and reading x0 out of the hypervisor's vCPU) and of programming the
     # pointer authentication keys. vmapple_handoff_poll does the same catch
     # accel-neutrally, which is what lets this machine run under TCG.
-    depends on MAC_PVG
+    # MAC_PVG became a requirement of this machine in the fork this series
+    # sits on, at "hw/vmapple: build the machine only when apple-gfx is
+    # available": upstream's machine has nothing to answer the two display
+    # windows with unless the pvG front end is in the binary. "ask whether the
+    # display front end exists, and let it be asked for" is what lifts that:
+    # create_gfx() reads the binary instead of assuming a build flag, and
+    # gfx=off says the same thing openly. TCG's aarch64 target is named rather
+    # than TCG alone because meson's own gate for MAC_PVG names that target,
+    # and a build with no display library at all has no other accelerator.
+    depends on MAC_PVG || (TCG && AARCH64)
     default y if ARM
     imply PCI_DEVICES
     select ARM_GICV3
@@ -43,6 +52,9 @@ config VMAPPLE
     select VMAPPLE_AES
     select VMAPPLE_BDIF
     select VMAPPLE_CFG
-    select MAC_PVG_MMIO
+    # only when the front end can be selected at all: hw/display/Kconfig
+    # defines MAC_PVG_MMIO as `depends on MAC_PVG && AARCH64`, so asking for it
+    # in a build without pvg is a request Kconfig cannot grant.
+    select MAC_PVG_MMIO if MAC_PVG
     select VMAPPLE_VIRTIO_BLK
     select VMAPPLE_VIRTIO_USB

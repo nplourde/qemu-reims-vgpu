@@ -362,14 +362,17 @@ static bool create_cfg(VMAppleMachineState *vms, MemoryRegion *mem,
  *
  * hw/display/meson.build compiles the apple-gfx sources only when meson's `pvg`
  * dependency resolves, which means only when configure was given --enable-pvg
- * and a reims-vgpu dist tree was on PKG_CONFIG_PATH. hw/vmapple/Kconfig, on the
- * other hand, selects MAC_PVG_MMIO for this machine unconditionally. Those are
- * two different questions - Kconfig says the machine wants the front end, meson
- * says this binary may not contain it - and nothing in the old code noticed the
- * difference. qdev_new() accepts any name, so the mismatch was only caught at
- * sysbus_realize_and_unref(), which aborts with "device 'apple-gfx-mmio' not
- * found": a message that says nothing about the build that produced it, in a
- * run that dies before the firmware is loaded.
+ * and a reims-vgpu dist tree was on PKG_CONFIG_PATH. The machine used to be
+ * gated by that same dependency: hw/vmapple/Kconfig said `depends on MAC_PVG`,
+ * following "hw/vmapple: build the machine only when apple-gfx is available"
+ * in the fork this series sits on, and macos-style Kconfig selected
+ * MAC_PVG_MMIO unconditionally on top of that. Kconfig and meson answer two
+ * different questions - whether the machine is in the binary, and whether the
+ * front end is - and a machine that assumes the second from the first has no
+ * way to say which it got. qdev_new() accepts any name, so a binary with the
+ * machine and without the front end used to reach sysbus_realize_and_unref()
+ * and abort there with "device 'apple-gfx-mmio' not found", before the
+ * firmware was loaded and with no word about the build that produced it.
  *
  * Ask QOM instead. object_class_by_name() is the same call vmapple_set_tablet()
  * uses to decide whether a name names a USB device, and its answer comes from
