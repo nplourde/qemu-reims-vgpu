@@ -111,6 +111,18 @@ struct VMAppleMachineState {
      */
     uint32_t cfg_window;
     MemoryRegion cfg_tail_mr;
+    /*
+     * Whether a display device is created at the APV-GFX and APV-IOSFC windows.
+     * The front end that would be created there is a separate build option from
+     * the machine itself (see the comment above create_gfx), so the machine has
+     * to answer two questions the old code never asked: what to do in a binary
+     * that contains no such device, and what to do when a caller asks for no
+     * display device. Default true: every machine built before this commit gets
+     * the device it got then.
+     */
+    bool gfx;
+    MemoryRegion gfx_inert_mr;
+    MemoryRegion iosfc_inert_mr;
 };
 
 #define TYPE_VMAPPLE_MACHINE   MACHINE_TYPE_NAME("vmapple")
@@ -345,18 +357,92 @@ static bool create_cfg(VMAppleMachineState *vms, MemoryRegion *mem,
     return true;
 }
 
-static void create_gfx(VMAppleMachineState *vms, MemoryRegion *mem)
+/*
+ * The QOM type create_gfx instantiates.
+ *
+ * hw/display/meson.build compiles the apple-gfx sources only when meson's `pvg`
+ * dependency resolves, which means only when configure was given --enable-pvg
+ * and a reims-vgpu dist tree was on PKG_CONFIG_PATH. hw/vmapple/Kconfig, on the
+ * other hand, selects MAC_PVG_MMIO for this machine unconditionally. Those are
+ * two different questions - Kconfig says the machine wants the front end, meson
+ * says this binary may not contain it - and nothing in the old code noticed the
+ * difference. qdev_new() accepts any name, so the mismatch was only caught at
+ * sysbus_realize_and_unref(), which aborts with "device 'apple-gfx-mmio' not
+ * found": a message that says nothing about the build that produced it, in a
+ * run that dies before the firmware is loaded.
+ *
+ * Ask QOM instead. object_class_by_name() is the same call vmapple_set_tablet()
+ * uses to decide whether a name names a USB device, and its answer comes from
+ * the binary rather than from a flag the build may or may not have set.
+ */
+#define VMAPPLE_GFX_TYPE "apple-gfx-mmio"
+
+/*
+ * What "no display device" means here: back both windows with memory and wire
+ * nothing to them. The windows stay answered because the guest's own device
+ * tree declares addresses there; leaving them as holes is the failure this
+ * machine has already met twice, once below the config page (cfg-window) and
+ * once above the RTC-select block (select-window), both times as a synchronous
+ * external abort taken by iBootStage2 and then a panic.
+ *
+ * What is not claimed: that zero is what the device would have answered. Its
+ * register file is not modelled here. Nor does anything record whether a guest
+ * touches these windows at all when no device is behind them, because an inert
+ * window answers silently - unlike a hole, it leaves no unassigned-access line
+ * in the log. Separating "nobody probes them" from "somebody probes them and
+ * gets zero" needs a census of accesses, which is not this.
+ */
+static void create_gfx_inert(VMAppleMachineState *vms, MemoryRegion *mem)
+{
+    memory_region_init_ram(&vms->gfx_inert_mr, NULL, "vmapple.gfx.inert",
+                           vms->memmap[VMAPPLE_APV_GFX].size, &error_fatal);
+    memory_region_init_ram(&vms->iosfc_inert_mr, NULL, "vmapple.iosfc.inert",
+                           vms->memmap[VMAPPLE_APV_IOSFC].size, &error_fatal);
+    memory_region_add_subregion(mem, vms->memmap[VMAPPLE_APV_GFX].base,
+                                &vms->gfx_inert_mr);
+    memory_region_add_subregion(mem, vms->memmap[VMAPPLE_APV_IOSFC].base,
+                                &vms->iosfc_inert_mr);
+    warn_report("vmapple: gfx=off: no device realizes at 0x%" HWADDR_PRIx
+                " (%d KiB) or 0x%" HWADDR_PRIx " (%d KiB): both windows are "
+                "zeroed memory, and neither irq %d nor irq %d is wired",
+                vms->memmap[VMAPPLE_APV_GFX].base,
+                (int) (vms->memmap[VMAPPLE_APV_GFX].size / KiB),
+                vms->memmap[VMAPPLE_APV_IOSFC].base,
+                (int) (vms->memmap[VMAPPLE_APV_IOSFC].size / KiB),
+                vms->irqmap[VMAPPLE_APV_GFX], vms->irqmap[VMAPPLE_APV_IOSFC]);
+}
+
+static bool create_gfx(VMAppleMachineState *vms, MemoryRegion *mem,
+                       Error **errp)
 {
     int irq_gfx = vms->irqmap[VMAPPLE_APV_GFX];
     int irq_iosfc = vms->irqmap[VMAPPLE_APV_IOSFC];
     SysBusDevice *gfx;
 
-    gfx = SYS_BUS_DEVICE(qdev_new("apple-gfx-mmio"));
+    if (!vms->gfx) {
+        create_gfx_inert(vms, mem);
+        return true;
+    }
+
+    if (!object_class_by_name(VMAPPLE_GFX_TYPE)) {
+        error_setg(errp, "this binary has no QOM type '%s': the display front "
+                   "end is compiled only when the build resolves the pvg "
+                   "dependency, which means --enable-pvg and a reims-vgpu dist "
+                   "tree on PKG_CONFIG_PATH. Pass -machine vmapple,gfx=off to "
+                   "boot with no display device at all", VMAPPLE_GFX_TYPE);
+        return false;
+    }
+
+    gfx = SYS_BUS_DEVICE(qdev_new(VMAPPLE_GFX_TYPE));
     sysbus_mmio_map(gfx, 0, vms->memmap[VMAPPLE_APV_GFX].base);
     sysbus_mmio_map(gfx, 1, vms->memmap[VMAPPLE_APV_IOSFC].base);
     sysbus_connect_irq(gfx, 0, qdev_get_gpio_in(vms->gic, irq_gfx));
     sysbus_connect_irq(gfx, 1, qdev_get_gpio_in(vms->gic, irq_iosfc));
-    sysbus_realize_and_unref(gfx, &error_fatal);
+    if (!sysbus_realize_and_unref(gfx, errp)) {
+        return false;
+    }
+
+    return true;
 }
 
 static void create_aes(VMAppleMachineState *vms, MemoryRegion *mem)
@@ -3584,7 +3670,7 @@ static void mach_vmapple_init(MachineState *machine)
     create_bdif(vms, sysmem);
     create_pvpanic(vms, sysmem);
     create_aes(vms, sysmem);
-    create_gfx(vms, sysmem);
+    create_gfx(vms, sysmem, &error_fatal);
     create_uart(vms, VMAPPLE_UART, sysmem, serial_hd(0));
     create_rtc(vms);
     create_rtc_select(vms, sysmem);
@@ -3758,6 +3844,20 @@ static void vmapple_machine_class_init(ObjectClass *oc, const void *data)
                                          "installer link, for restoring a guest");
 }
 
+static bool vmapple_get_gfx(Object *obj, Error **errp)
+{
+    VMAppleMachineState *vms = VMAPPLE_MACHINE(obj);
+
+    return vms->gfx;
+}
+
+static void vmapple_set_gfx(Object *obj, bool value, Error **errp)
+{
+    VMAppleMachineState *vms = VMAPPLE_MACHINE(obj);
+
+    vms->gfx = value;
+}
+
 static void vmapple_instance_init(Object *obj)
 {
     VMAppleMachineState *vms = VMAPPLE_MACHINE(obj);
@@ -3791,6 +3891,13 @@ static void vmapple_instance_init(Object *obj)
         "How many bytes at the rtc-select base answer: the device maps 0x4000 "
         "of them; anything above that, up to here, is backed by memory reading "
         "zero (default 0x4000: just what the device maps)");
+
+    vms->gfx = true;
+    object_property_add_bool(obj, "gfx", vmapple_get_gfx, vmapple_set_gfx);
+    object_property_set_description(obj, "gfx",
+        "Create a display device at the APV-GFX and APV-IOSFC windows (default "
+        "on). With off, nothing realizes there: both windows are backed by "
+        "zeroed memory and neither of their two irqs is wired");
 }
 
 static void vmapple_instance_finalize(Object *obj)
