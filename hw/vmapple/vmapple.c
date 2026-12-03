@@ -117,10 +117,15 @@ struct VMAppleMachineState {
      * the machine itself (see the comment above create_gfx), so the machine has
      * to answer two questions the old code never asked: what to do in a binary
      * that contains no such device, and what to do when a caller asks for no
-     * display device. Default true: every machine built before this commit gets
-     * the device it got then.
+     * display device. The default is read off the binary at instance init, so a
+     * command line written before this commit gets the device where the device
+     * exists and an answered window where it does not.
      */
     bool gfx;
+    /* Whether the caller named `gfx' at all: the default is read off the
+     * binary, and the log says which of the two put the windows in inert.
+     */
+    bool gfx_asked;
     MemoryRegion gfx_inert_mr;
     MemoryRegion iosfc_inert_mr;
 };
@@ -395,7 +400,8 @@ static bool create_cfg(VMAppleMachineState *vms, MemoryRegion *mem,
  * in the log. Separating "nobody probes them" from "somebody probes them and
  * gets zero" needs a census of accesses, which is not this.
  */
-static void create_gfx_inert(VMAppleMachineState *vms, MemoryRegion *mem)
+static void create_gfx_inert(VMAppleMachineState *vms, MemoryRegion *mem,
+                             bool asked_off)
 {
     memory_region_init_ram(&vms->gfx_inert_mr, NULL, "vmapple.gfx.inert",
                            vms->memmap[VMAPPLE_APV_GFX].size, &error_fatal);
@@ -405,9 +411,11 @@ static void create_gfx_inert(VMAppleMachineState *vms, MemoryRegion *mem)
                                 &vms->gfx_inert_mr);
     memory_region_add_subregion(mem, vms->memmap[VMAPPLE_APV_IOSFC].base,
                                 &vms->iosfc_inert_mr);
-    warn_report("vmapple: gfx=off: no device realizes at 0x%" HWADDR_PRIx
+    warn_report("vmapple: %s: no device realizes at 0x%" HWADDR_PRIx
                 " (%d KiB) or 0x%" HWADDR_PRIx " (%d KiB): both windows are "
                 "zeroed memory, and neither irq %d nor irq %d is wired",
+                asked_off ? "gfx asked off"
+                          : "this binary has no apple-gfx-mmio type",
                 vms->memmap[VMAPPLE_APV_GFX].base,
                 (int) (vms->memmap[VMAPPLE_APV_GFX].size / KiB),
                 vms->memmap[VMAPPLE_APV_IOSFC].base,
@@ -420,19 +428,20 @@ static bool create_gfx(VMAppleMachineState *vms, MemoryRegion *mem,
 {
     int irq_gfx = vms->irqmap[VMAPPLE_APV_GFX];
     int irq_iosfc = vms->irqmap[VMAPPLE_APV_IOSFC];
+    bool have_front_end = object_class_by_name(VMAPPLE_GFX_TYPE) != NULL;
     SysBusDevice *gfx;
 
     if (!vms->gfx) {
-        create_gfx_inert(vms, mem);
+        create_gfx_inert(vms, mem, vms->gfx_asked);
         return true;
     }
 
-    if (!object_class_by_name(VMAPPLE_GFX_TYPE)) {
+    if (!have_front_end) {
         error_setg(errp, "this binary has no QOM type '%s': the display front "
                    "end is compiled only when the build resolves the pvg "
                    "dependency, which means --enable-pvg and a reims-vgpu dist "
-                   "tree on PKG_CONFIG_PATH. Pass -machine vmapple,gfx=off to "
-                   "boot with no display device at all", VMAPPLE_GFX_TYPE);
+                   "tree on PKG_CONFIG_PATH. The windows can be left answered "
+                   "with -machine vmapple,gfx=off", VMAPPLE_GFX_TYPE);
         return false;
     }
 
@@ -3859,6 +3868,7 @@ static void vmapple_set_gfx(Object *obj, bool value, Error **errp)
     VMAppleMachineState *vms = VMAPPLE_MACHINE(obj);
 
     vms->gfx = value;
+    vms->gfx_asked = true;
 }
 
 static void vmapple_instance_init(Object *obj)
@@ -3895,12 +3905,14 @@ static void vmapple_instance_init(Object *obj)
         "of them; anything above that, up to here, is backed by memory reading "
         "zero (default 0x4000: just what the device maps)");
 
-    vms->gfx = true;
+    vms->gfx = object_class_by_name(VMAPPLE_GFX_TYPE) != NULL;
     object_property_add_bool(obj, "gfx", vmapple_get_gfx, vmapple_set_gfx);
     object_property_set_description(obj, "gfx",
-        "Create a display device at the APV-GFX and APV-IOSFC windows (default "
-        "on). With off, nothing realizes there: both windows are backed by "
-        "zeroed memory and neither of their two irqs is wired");
+        "Create a display device at the APV-GFX and APV-IOSFC windows. The "
+        "default is measured from this binary rather than assumed: on where the "
+        "front end was compiled in, off where it was not. With off, nothing "
+        "realizes there: both windows are backed by zeroed memory and neither "
+        "of their two irqs is wired");
 }
 
 static void vmapple_instance_finalize(Object *obj)
