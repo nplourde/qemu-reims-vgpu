@@ -1369,6 +1369,257 @@ int vmapple_usb_configuration(bool *live)
 }
 
 /*
+ * The one device-tree property whose absence is the current wall, and why it is
+ * changed in the guest's RAM instead of on the disk.
+ *
+ * gpu-sysmem-reserve-percent sits in the gfx node with a length word of 0x8000000c.
+ * The high bit of that word marks the value as a SysCfg key to resolve rather than a
+ * literal, and the key it names is "syscfg/gsrp". This machine has no SysCfg
+ * component - neither IPSW carries one - and 18 of the 25 properties that arrive as
+ * references are simply gone from the tree the guest runs, which is how a property
+ * that Apple's own component carries vanishes from the guest's own copy: 38.26 read
+ * the live tree out of run 463's RAM and the gfx node has compatible, role=APV_GFX,
+ * reg and interrupts, and no reservation property at all.
+ *
+ * The cost of that absence is measured and large. iBootStage2's own display driver
+ * walks the whole six-rung IOSurface device-config ladder against reims-vgpu's model
+ * and accepts our baseline - scripts/gfx-registers.py counts 42 register operations
+ * in the first 24,577 bytes of run 464's serial - and after that byte the same run
+ * issues zero accesses to 0x30200000 for the rest of a boot that reaches a desktop,
+ * while WindowServer states the reason in its own words in the log ring: "
+ * getParavirtDisplayCount: Did not find a AppleParavirtGPU". So the device is
+ * acceptable to a 27-era Apple driver, the tree names it with role=APV_GFX and
+ * interrupt 49, and the driver still publishes no service.
+ *
+ * Both disk routes are closed by measurement rather than by assumption. Editing the
+ * tree inside the volume puts iBootStage2 into recovery mode: run 465 patched four
+ * copies at remembered offsets and got recovery mode; run 466 patched four copies at
+ * derived offsets, framing validated, reference bit cleared, budget respected, and
+ * got serial byte-identical to run 465. It is the APFS System volume seal
+ * re-verifying, and it does not care which bytes changed. The restore-side graft that
+ * replaced it reaches the wrong component: dt_graft_syscfg_literal() runs from
+ * recovery_send_component(), and the installed DeviceTree is sent from restore.c's
+ * "About to send %s" path, which never calls it. Run 467 showed that from its log and
+ * not from the source: the instrument spoke once, at 07:41:07 about the 12,229-byte
+ * ramdisk tree, which carries no such record, and was silent at 08:24:19 when
+ * DeviceTree itself went. idevicerestore contains no LZFSE anywhere, so even where it
+ * does call the graft it holds the component compressed and cannot see the record.
+ *
+ * That leaves the copy in the guest's RAM, and two passes in this file that have
+ * already changed records there and had the guest act on them: the NCM rename above,
+ * and the nvram-bank geometry fix below, which is what took runs 109-126 out of
+ * ramrod_wait_for_nvram and let the restore continue. That is the evidence that a
+ * record rewritten here is a record the kernel reads, and it is why this pass is
+ * written like those two rather than as a third attempt at the disk.
+ *
+ * Only what fits may change. The value area is 12 bytes and the offset of every
+ * record behind it is computed from that, because an ADT is one flat serialization:
+ * name (32) + length (4) + value (round_up(len, 4)). So the write clears the
+ * reference bit, keeps the length word's value-byte count at 12, and puts the literal
+ * and its NUL inside the 12 bytes already there - the same shape the disk experiment
+ * aimed at, so the two stay comparable whichever one works.
+ *
+ * MBOOT_ADT_GSRP=<literal> asks for it; with no value set nothing here runs, so the
+ * control boot and the grafted boot differ by one environment variable and nothing
+ * else. MBOOT_ADT_GSRP_FROM narrows which copies are rewritten, defaulting to the
+ * SysCfg name the record carries, which is also what makes the pass idempotent - a
+ * copy that survives gets re-checked on every pass and must not be changed twice.
+ */
+#define VMAPPLE_GSRP_NAME "gpu-sysmem-reserve-percent"
+#define VMAPPLE_GSRP_DEFAULT_FROM "syscfg/gsrp"
+#define VMAPPLE_GSRP_REF 0x80000000u
+static uint64_t vmapple_gsrp_hot[VMAPPLE_ADT_HOT];
+static int vmapple_gsrp_hot_n;
+static int vmapple_gsrp_pass;
+
+static void vmapple_gsrp_hot_add(uint64_t gpa)
+{
+    int i;
+
+    for (i = 0; i < vmapple_gsrp_hot_n; i++) {
+        if (vmapple_gsrp_hot[i] == gpa) {
+            return;
+        }
+    }
+    if (vmapple_gsrp_hot_n < VMAPPLE_ADT_HOT) {
+        vmapple_gsrp_hot[vmapple_gsrp_hot_n++] = gpa;
+        return;
+    }
+    warn_report("%s vmapple: the gpu-sysmem-reserve-percent located-record list is "
+                "full at %d, so the copy at gpa 0x%" PRIx64 " is only re-checked on a "
+                "full sweep", vmapple_wall_stamp(), VMAPPLE_ADT_HOT, gpa);
+}
+
+/*
+ * One located record: read the length word, and where it marks a SysCfg reference,
+ * replace the value and clear the bit. Returns 1 when the value was set this call, 0
+ * when it was left alone - including the good case, where a previous pass already
+ * resolved it - and -1 when no padded record name sits at that address any more,
+ * which is how a tree copy that has gone away leaves the list.
+ */
+static int vmapple_gsrp_record(VMAppleMachineState *vms, uint64_t gpa,
+                               const char *want, const char *from)
+{
+    static const char name32[32] = VMAPPLE_GSRP_NAME;
+    uint8_t *ram = vmapple_ram(vms, gpa, sizeof name32 + 4 + 64);
+    uint32_t word, len;
+    char *val;
+
+    if (!ram || memcmp(ram, name32, sizeof name32)) {
+        return -1;
+    }
+    word = ldl_le_p(ram + sizeof name32);
+    len = word & 0x0fffffffu;
+    val = (char *) (ram + sizeof name32 + 4);
+    if (len < 4 || len > 512) {
+        warn_report("%s vmapple: a padded %s record at gpa 0x%" PRIx64 " carries a "
+                    "length word of 0x%08x, which is not a value this pass can read",
+                    vmapple_wall_stamp(), VMAPPLE_GSRP_NAME, gpa, word);
+        return 0;
+    }
+    if (!(word & VMAPPLE_GSRP_REF)) {
+        warn_report("%s vmapple: the %s record at gpa 0x%" PRIx64 " already reads "
+                    "\"%.*s\" as a literal (length word 0x%08x), so there is no SysCfg "
+                    "name to resolve here and the record is left alone: this pass must "
+                    "not change a copy twice", vmapple_wall_stamp(),
+                    VMAPPLE_GSRP_NAME, gpa, (int) len, val, word);
+        return 0;
+    }
+    if (strncmp(val, from, strlen(from))) {
+        warn_report("%s vmapple: the %s record at gpa 0x%" PRIx64 " holds \"%.*s\", "
+                    "not the SysCfg name %s it was expected to: left alone",
+                    vmapple_wall_stamp(), VMAPPLE_GSRP_NAME, gpa, (int) len, val, from);
+        return 0;
+    }
+    if (strlen(want) + 1 > len) {
+        warn_report("%s vmapple: gpu-sysmem-reserve-percent's value area at gpa 0x%"
+                    PRIx64 " is %u bytes and \"%s\" plus its NUL needs %zu. That value "
+                    "area is what the offset of every record behind it is computed "
+                    "from, so the replacement has to fit rather than the tree move",
+                    vmapple_wall_stamp(), gpa, len, want, strlen(want) + 1);
+        return -1;
+    }
+    memset(val, 0, len);
+    memcpy(val, want, strlen(want));
+    stl_le_p(ram + sizeof name32, len);      /* the reference bit is what comes off */
+    warn_report("%s vmapple: the %s record at gpa 0x%" PRIx64 " now reads \"%s\" as a "
+                "literal: the length word went 0x%08x -> 0x%08x and the value area "
+                "stayed %u bytes, so the stride stayed 32 + 4 + %u and no record behind "
+                "it moved. The guest had been reading a SysCfg key this machine never "
+                "answers, which is how the property disappeared from its own tree. "
+                "Whether XNU's GPU driver reads this copy is not answered here: run "
+                "464's register trace, 42 operations from iBootStage2 and none from "
+                "XNU, is what will say", vmapple_wall_stamp(), VMAPPLE_GSRP_NAME, gpa,
+                want, word, len, len, (uint32_t) ROUND_UP(len, 4));
+    return 1;
+}
+
+static int vmapple_gsrp_percent(bool *live)
+{
+    VMAppleMachineState *vms = VMAPPLE_MACHINE(qdev_get_machine());
+    const char *want = getenv("MBOOT_ADT_GSRP");
+    const char *from = getenv("MBOOT_ADT_GSRP_FROM") ?: VMAPPLE_GSRP_DEFAULT_FROM;
+    const char *every_s = getenv("MBOOT_ADT_FULL_EVERY");
+    static const char name32[32] = VMAPPLE_GSRP_NAME;
+    bool all = g_str_equal(getenv("MBOOT_ADT_GSRP_SCAN_ALL") ?: "",
+                           "1") || g_str_equal(getenv("MBOOT_NCM_SCAN_ALL") ?: "", "1");
+    uint64_t mem = vms->memmap[VMAPPLE_MEM].base;
+    uint64_t span = MACHINE(vms)->ram_size;
+    int patched = 0, asked = 0, dropped = 0, i;
+    int started = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
+    int last = all ? 1 : G_N_ELEMENTS(vmapple_ncm_where);
+    int every = (every_s && *every_s) ? atoi(every_s) : VMAPPLE_ADT_FULL_EVERY;
+    bool sweep = all || !vmapple_gsrp_hot_n ||
+                 (every > 0 && (vmapple_gsrp_pass % every) == 0);
+    char extra[160] = "";
+
+    if (live) {
+        *live = false;
+    }
+    if (!want || !*want) {
+        return 0;
+    }
+
+    if (sweep) {
+        for (i = 0; i < last; i++) {
+            uint64_t lo = all ? mem : vmapple_ncm_where[i].from;
+            uint64_t hi = all ? mem + span : vmapple_ncm_where[i].to;
+            uint8_t *ram = vmapple_ram(vms, lo, hi - lo), *hit;
+            uint64_t off = 0;
+
+            if (!ram) {
+                continue;
+            }
+            while ((hit = memmem(ram + off, (hi - lo) - off, name32,
+                                 sizeof name32)) != NULL) {
+                uint64_t gpa = lo + (hit - ram);
+                int r;
+
+                off = (hit - ram) + sizeof name32;
+                r = vmapple_gsrp_record(vms, gpa, want, from);
+                if (r < 0) {
+                    continue;
+                }
+                asked++;
+                if (r > 0) {
+                    patched++;
+                    if (live && !all && vmapple_adt_live_span(gpa)) {
+                        *live = true;
+                    }
+                }
+                vmapple_gsrp_hot_add(gpa);
+            }
+        }
+        vmapple_gsrp_pass = 0;
+    } else {
+        int keep = 0;
+
+        for (i = 0; i < vmapple_gsrp_hot_n; i++) {
+            uint64_t gpa = vmapple_gsrp_hot[i];
+            int r = vmapple_gsrp_record(vms, gpa, want, from);
+
+            if (r < 0) {
+                dropped++;
+                continue;
+            }
+            asked++;
+            if (r > 0) {
+                patched++;
+                if (live && !all && vmapple_adt_live_span(gpa)) {
+                    *live = true;
+                }
+            }
+            vmapple_gsrp_hot[keep++] = gpa;
+        }
+        vmapple_gsrp_hot_n = keep;
+    }
+    vmapple_gsrp_pass++;
+    if (dropped) {
+        snprintf(extra, sizeof extra,
+                 ", and the padded record name had gone from %d located address(es), "
+                 "so that tree copy has stopped existing",
+                 dropped);
+    }
+
+    /* The two kinds of zero are named, because run 421 read "0 of them set" as a
+     * failure when it was the success case: a record the pass has already resolved
+     * reports that it is a literal and is left alone. */
+    warn_report("%s vmapple: %s for %s - %d record%s in the searched spans: %d newly "
+                "set to \"%s\", %d already a literal or naming something else, in %"
+                PRId64 " ms%s. If XNU's paravirtualized GPU driver publishes a service "
+                "after this, the missing reservation property was load-bearing; if the "
+                "register trace still shows nothing from XNU, it was not, and the "
+                "finding that the driver never instantiates gets stronger rather than "
+                "weaker.",
+                vmapple_wall_stamp(),
+                sweep ? "full sweep of the spans" : "re-check of located records",
+                VMAPPLE_GSRP_NAME, asked, asked == 1 ? "" : "s", patched, want,
+                asked - patched,
+                qemu_clock_get_ms(QEMU_CLOCK_REALTIME) - started, extra);
+    return patched;
+}
+
+/*
  * What the device tree says about NVRAM, and whether that is what the kernel
  * reads.
  *
@@ -3529,9 +3780,13 @@ static void vmapple_adt_timer_fire(void *opaque)
 {
     bool live = false;
     int set = vmapple_usb_configuration(&live);
+    int gsrp = vmapple_gsrp_percent(&live);
 
-    if (set < 0) {
-        return;             /* asked for a name that will not fit: say it once */
+    if (set < 0 || gsrp < 0) {
+        /* asked for a value that will not fit in the record's value area: one of
+         * those is a permanent refusal, and repeating it every few seconds would
+         * bury the rest of the log without changing the answer */
+        return;
     }
     if (--vmapple_adt_tries > 0) {
         timer_mod(vmapple_adt_timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) +
@@ -3560,8 +3815,8 @@ static void vmapple_reset(void *opaque)
 #else
     timer_mod(vms->handoff, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) +
               VMAPPLE_HANDOFF_POLL_MS);
-    if (getenv("MBOOT_ADT_CONFIGURATION") && getenv("MBOOT_ADT_CONFIGURATION_OFF")
-        == NULL) {
+    if ((getenv("MBOOT_ADT_CONFIGURATION") && getenv("MBOOT_ADT_CONFIGURATION_OFF")
+         == NULL) || (getenv("MBOOT_ADT_GSRP") && *getenv("MBOOT_ADT_GSRP"))) {
         int first = vmapple_adt_env_s("MBOOT_ADT_FIRST_S",
                                       VMAPPLE_ADT_FIRST_MS / 1000);
         int gap = vmapple_adt_env_s("MBOOT_ADT_GAP_S", VMAPPLE_ADT_GAP_MS / 1000);
@@ -3576,8 +3831,9 @@ static void vmapple_reset(void *opaque)
         timer_del(vmapple_adt_timer);
         timer_mod(vmapple_adt_timer,
                   qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + first * 1000);
-        warn_report("vmapple: on reset, arming the device-tree "
-                    "configuration-string pass: %d tries, first at %d s and %d s "
+        warn_report("vmapple: on reset, arming the device-tree passes "
+                    "(configuration-string, and gpu-sysmem-reserve-percent if "
+                    "MBOOT_ADT_GSRP is set): %d tries, first at %d s and %d s "
                     "apart on the real clock, asking for the name %s, searching "
                     "%s. Only the first try and then every %d tries search the "
                     "spans, and every %d s of wall clock after that; the tries in "
