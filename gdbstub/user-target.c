@@ -13,9 +13,19 @@
 #include "gdbstub/syscalls.h"
 #include "qemu.h"
 #include "internals.h"
-#ifdef CONFIG_LINUX
+/*
+ * A Linux *host* is not a Linux *guest*. These blocks reach into linux-user
+ * for do_guest_openat(), do_guest_readlink() and the auxv of an ELF load, and
+ * for linux-user/qemu.h, whose struct image_info and TaskState collide with
+ * the ones this target defines. Upstream never met the combination because
+ * bsd-user does not build on a Linux host; the Darwin target does, and the
+ * guest here is not Linux, so the plain host syscalls below are the answer.
+ */
+#if defined(CONFIG_LINUX) && defined(CONFIG_LINUX_USER)
 #include "linux-user/loader.h"
 #include "linux-user/qemu.h"
+#elif defined(CONFIG_DARWIN_USER)
+#include "gdbstub/internals.h"
 #endif
 
 /*
@@ -229,7 +239,7 @@ void gdb_handle_query_offsets(GArray *params, void *user_ctx)
     gdb_put_strbuf();
 }
 
-#if defined(CONFIG_LINUX)
+#if defined(CONFIG_LINUX) && defined(CONFIG_LINUX_USER)
 /* Partial user only duplicate of helper in gdbstub.c */
 static inline int target_memory_rw_debug(CPUState *cpu, target_ulong addr,
                                          uint8_t *buf, int len, bool is_write)
@@ -284,6 +294,29 @@ void gdb_handle_query_xfer_auxv(GArray *params, void *user_ctx)
     gdb_put_packet_binary(gdbserver_state.str_buf->str,
                       gdbserver_state.str_buf->len, true);
 }
+#elif defined(CONFIG_DARWIN_USER)
+/*
+ * A Darwin guest has no auxv, and saying so is a real answer rather than a
+ * stub. An ELF kernel builds the vector at exec time and the guest reads it
+ * with AT_* keys; a Mach-O kernel puts the same information in the MH_* load
+ * commands it hands the process, which the loader has already consumed by the
+ * time a debugger can ask. The honest qXfer:auxv:read reply is therefore the
+ * empty last record, and this is where the difference between the two guest
+ * ABIs has to be written down: an ELF guest asks for the auxv through this
+ * packet and gets bytes, a Mach-O guest asks and gets nothing, and both are
+ * correct.
+ */
+void gdb_handle_query_xfer_auxv(GArray *params, void *user_ctx)
+{
+    if (params->len < 2) {
+        gdb_put_packet("E22");
+        return;
+    }
+
+    g_string_assign(gdbserver_state.str_buf, "l");
+    gdb_put_packet_binary(gdbserver_state.str_buf->str,
+                          gdbserver_state.str_buf->len, true);
+}
 #endif
 
 static const char *get_filename_param(GArray *params, int i)
@@ -309,7 +342,7 @@ void gdb_handle_v_file_open(GArray *params, void *user_ctx)
     uint64_t flags = gdb_get_cmd_param(params, 1)->val_ull;
     uint64_t mode = gdb_get_cmd_param(params, 2)->val_ull;
 
-#ifdef CONFIG_LINUX
+#if defined(CONFIG_LINUX) && defined(CONFIG_LINUX_USER)
     int fd = do_guest_openat(cpu_env(gdbserver_state.g_cpu), 0, filename,
                              flags, mode, false);
 #else
@@ -371,7 +404,7 @@ void gdb_handle_v_file_readlink(GArray *params, void *user_ctx)
         return;
     }
 
-#ifdef CONFIG_LINUX
+#if defined(CONFIG_LINUX) && defined(CONFIG_LINUX_USER)
     ssize_t n = do_guest_readlink(filename, buf, BUFSIZ);
 #else
     ssize_t n = readlink(filename, buf, BUFSIZ);
