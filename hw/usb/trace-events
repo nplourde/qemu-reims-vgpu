@@ -416,3 +416,6 @@ usb_bt_hci_unknown_control(int request, int value, int index, int length) "reque
 usb_bt_hci_mtk_reg_read(uint32_t reg, uint32_t value) "reg 0x%08x value 0x%08x"
 usb_bt_hci_mtk_uhw_write(uint32_t reg, uint32_t value) "reg 0x%08x value 0x%08x"
 usb_bt_hci_wmt(uint8_t op, int arg) "op 0x%02x first payload byte %d"
+usb_bt_hci_usbfs_open(unsigned ifaces, uint8_t evt, uint8_t acl_in, uint8_t acl_out) "%u interfaces, events on 0x%02x, ACL on 0x%02x and 0x%02x"
+usb_bt_hci_usbfs_urb_error(uint8_t ep, int status) "endpoint 0x%02x status %d"
+usb_bt_hci_usbfs_release(void) ""
