@@ -65,13 +65,16 @@ target_dirs = config_host['TARGET_DIRS'].split()
 # type of binaries to build
 have_linux_user = false
 have_bsd_user = false
+# mboot: user-mode emulation of a Darwin guest; see darwin-user/.
+have_darwin_user = false
 have_system = false
 foreach target : target_dirs
   have_linux_user = have_linux_user or target.endswith('linux-user')
   have_bsd_user = have_bsd_user or target.endswith('bsd-user')
+  have_darwin_user = have_darwin_user or target.endswith('darwin-user')
   have_system = have_system or target.endswith('-softmmu')
 endforeach
-have_user = have_linux_user or have_bsd_user
+have_user = have_linux_user or have_bsd_user or have_darwin_user
 
 ############
 # Programs #
@@ -3329,6 +3332,18 @@ foreach target : target_dirs
       error('Target @0@ is only available on a BSD host'.format(target))
     endif
     config_target += { 'CONFIG_BSD_USER': 'y' }
+  elif target.endswith('darwin-user')
+    # A Darwin *guest* on a Linux *host*: the emulator maps the XNU system call
+    # ABI onto Linux syscalls and host threads, so no other host has anything
+    # to gain from it. It is also strictly opt-in, never in the default target
+    # list; a build only gets it by naming aarch64-darwin-user.
+    if host_os != 'linux'
+      if default_targets
+        continue
+      endif
+      error('Target @0@ is only available on a Linux host'.format(target))
+    endif
+    config_target += { 'CONFIG_DARWIN_USER': 'y' }
   elif target.endswith('softmmu')
     config_target += { 'CONFIG_SYSTEM_ONLY': 'y' }
     config_target += { 'CONFIG_SOFTMMU': 'y' }
@@ -3918,6 +3933,7 @@ common_user_inc = []
 
 subdir('common-user')
 subdir('bsd-user')
+subdir('darwin-user')
 subdir('linux-user')
 
 # needed for fuzzing binaries
@@ -4357,6 +4373,12 @@ foreach target : target_dirs
       dir = base_dir / abi
       arch_srcs += files(dir / 'signal.c', dir / 'target_arch_cpu.c')
     endif
+    if 'CONFIG_DARWIN_USER' in config_target
+      # No host_os/ or host/ subdirectory: a Darwin guest's host is by
+      # definition Linux here, and what the guest needs from the host is
+      # decided per trap, not from a Linux syscall table.
+      base_dir = 'darwin-user'
+    endif
     target_inc += include_directories(
       base_dir,
       base_dir / abi,
@@ -4489,8 +4511,12 @@ foreach target : target_dirs
       }]
     endif
   else
+    # mboot: name a darwin-user binary after the ABI it runs, not just the ISA:
+    # qemu-aarch64 already belongs to the Linux target, and both can be
+    # configured into one tree.
+    user_name = target.endswith('darwin-user') ? target_name + '-darwin' : target_name
     execs = [{
-      'name': 'qemu-' + target_name,
+      'name': 'qemu-' + user_name,
       'win_subsystem': 'console',
       'sources': [],
       'dependencies': [target_stubs]
@@ -4890,7 +4916,7 @@ if config_all_accel.has_key('CONFIG_TCG')
   endif
   summary_info += {'TCG plugins':       get_option('plugins')}
   summary_info += {'TCG debug enabled': get_option('debug_tcg')}
-  if have_linux_user or have_bsd_user
+  if have_linux_user or have_bsd_user or have_darwin_user
     summary_info += {'syscall buffer debugging support': get_option('debug_remap')}
   endif
 endif

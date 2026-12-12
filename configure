@@ -241,6 +241,9 @@ EXESUF=""
 system="yes"
 linux_user=""
 bsd_user=""
+# mboot: off unless --enable-darwin-user says otherwise; --disable-darwin-user
+# is accepted so that a distro-style configure line can say so out loud.
+darwin_user=""
 plugins="$default_feature"
 subdirs=""
 ninja=""
@@ -698,6 +701,7 @@ for opt do
   --disable-user)
       linux_user="no" ;
       bsd_user="no" ;
+      darwin_user="no" ;
   ;;
   --enable-user) ;;
   --disable-linux-user) linux_user="no"
@@ -707,6 +711,10 @@ for opt do
   --disable-bsd-user) bsd_user="no"
   ;;
   --enable-bsd-user) bsd_user="yes"
+  ;;
+  --disable-darwin-user) darwin_user="no"
+  ;;
+  --enable-darwin-user) darwin_user="yes"
   ;;
   --enable-pie) pie="yes"
   ;;
@@ -811,8 +819,22 @@ if [ -n "$host_arch" ] && [ -d "$source_path/common-user/host/$host_arch" ]; the
             mak_wilds="${mak_wilds} $source_path/configs/targets/*-bsd-user.mak"
         fi
     fi
+    # mboot: the Darwin user-mode target, and never by default: it is a guest
+    # of a different OS than any of the upstream user-mode targets, so naming
+    # it is the whole of its opt-in. It needs a Linux host because what it
+    # maps the XNU ABI onto is Linux syscalls and host threads.
+    if [ "$darwin_user" = "" ] && echo "${target_list:-}" | grep -q -- "-darwin-user"; then
+        # --target-list=aarch64-darwin-user is opt-in enough on its own.
+        darwin_user=yes
+    fi
+    if [ "$darwin_user" = yes ]; then
+        if [ "$host_os" != linux ]; then
+            error_exit "darwin-user is only supported on a Linux host"
+        fi
+        mak_wilds="${mak_wilds} $source_path/configs/targets/*-darwin-user.mak"
+    fi
 else
-    if [ "$linux_user" = yes ] || [ "$bsd_user" = yes ]; then
+    if [ "$linux_user" = yes ] || [ "$bsd_user" = yes ] || [ "$darwin_user" = yes ]; then
         error_exit "user mode emulation not supported on this architecture"
     fi
 fi
@@ -880,6 +902,7 @@ cat << EOF
   user            supported user emulation targets
   linux-user      all linux usermode emulation targets
   bsd-user        all BSD usermode emulation targets
+  darwin-user     all Darwin (macOS) usermode emulation targets [Linux host]
   pie             Position Independent Executables
 
 NOTE: The object files are built at the place where configure is launched

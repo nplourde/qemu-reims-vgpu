@@ -1,0 +1,399 @@
+/*
+ *  qemu darwin user main
+ *
+ *  Entry point for the aarch64-darwin-user target: parse our options, bring up
+ *  TCG and one CPU, and hand the Mach-O image to the loader.
+ *
+ *  Shaped after bsd-user/main.c. Where it differs is where Darwin differs:
+ *  there is no ELF interpreter to run (a macOS executable is loaded at its
+ *  preferred address or slid by dyld, and the dynamic linker itself is Phase
+ *  5), and the CPU model has to carry FEAT_PAuth because the arm64e system
+ *  library and shared cache authenticate pointers on the way through every
+ *  call.
+ *
+ *  SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#include "qemu/osdep.h"
+#include <sys/resource.h>
+
+#include "qemu/help-texts.h"
+#include "qemu/units.h"
+#include "qemu/accel.h"
+#include "qemu-version.h"
+
+#include "qapi/error.h"
+#include "qemu.h"
+#include "qemu/config-file.h"
+#include "qemu/error-report.h"
+#include "qemu/path.h"
+#include "qemu/help_option.h"
+#include "qemu/module.h"
+#include "qemu/plugin.h"
+#include "qemu/envlist.h"
+#include "qemu/cutils.h"
+#include "user/guest-base.h"
+#include "user/page-protection.h"
+#include "accel/accel-ops.h"
+#include "accel/tcg/cpu-loop.h"
+#include "tcg/startup.h"
+#include "exec/log.h"
+#include "trace/control.h"
+#include "crypto/init.h"
+#include "qemu/guest-random.h"
+#include "exec/page-vary.h"
+
+#include "target_arch_cpu.h"
+
+/*
+ * TODO: Remove these and rely only on qemu_real_host_page_size(). They are
+ * what the shared user-mode TCG backend still rounds to; see qemu.h.
+ */
+uintptr_t qemu_host_page_size;
+intptr_t qemu_host_page_mask;
+
+/* The CPU this host thread is running; one host thread per guest thread. */
+__thread CPUState *thread_cpu;
+
+bool qemu_cpu_is_self(CPUState *cpu)
+{
+    return cpu == thread_cpu;
+}
+
+/*
+ * The highest guest address that can exist. With no reservation this is the
+ * whole guest space, which is what lets the page table skip its 32-bit fast
+ * path; see the comment on -R below for why we do not reserve.
+ */
+unsigned long guest_addr_max = ~0ul;
+
+static bool opt_one_insn_per_tb;
+
+#ifdef CONFIG_PLUGIN
+static QemuPluginList plugins = QTAILQ_HEAD_INITIALIZER(plugins);
+#endif
+
+/*
+ * The guest page size, which is TARGET_PAGE_SIZE now that target/arm/cpu-param.h
+ * fixes it for this target. Asserting it here is the point: if the target ever
+ * drifts back to a host-derived page size, this is where it becomes a build
+ * failure instead of a guest whose segments do not line up with its own page
+ * table. The host page is deliberately not rounded to it.
+ */
+#define DARWIN_TARGET_PAGE_SIZE  TARGET_PAGE_SIZE
+QEMU_BUILD_BUG_ON(DARWIN_TARGET_PAGE_SIZE != 16384);
+
+unsigned long reserved_va;
+
+/*
+ * The guest sysroot prefix. Empty means "no prefix": a Darwin absolute path is
+ * used as it is, which is right when the emulator is pointed at a directory
+ * tree that already is the guest root, and wrong in every other case. It cannot
+ * be NULL, because init_paths() reads it unconditionally.
+ */
+const char *darwin_prefix = "";
+
+/*
+ * Darwin's timebase, and why nothing here sets it.
+ *
+ * The plan was to pin the guest generic timer to Apple's 24 MHz through
+ * -cpu max,cntfrq=... That does not work, for two independent reasons, and the
+ * second says the whole idea is the wrong model of what macOS does:
+ *
+ *   1. A user-mode build has no cntfrq property. arm_cpu_post_init() adds it
+ *      inside the #ifndef CONFIG_USER_ONLY block that opens before the
+ *      "Not DEFINE_PROP_UINT32" comment for psci-conduit and closes after the
+ *      generic-timer property, and arm_cpu_realizefn() says the rest out loud:
+ *      "0 means the board didn't set a value, use the default. (We also get
+ *      here for the CONFIG_USER_ONLY case.)" A user target runs the virtual
+ *      counter at GTIMER_DEFAULT_HZ, and asking for the property fails at CPU
+ *      creation with "can't apply global max-arm-cpu.cntfrq=24000000: Property
+ *      'max-arm-cpu.cntfrq' not found".
+ *
+ *   2. macOS userland never asks the CPU how fast the timer is. In the seed's
+ *      own libsystem_kernel.dylib (arm64 slice) CNTFRQ_EL0 is read zero times
+ *      across all of __text; scripts/darwin-user/timebase-probe.py is the scan
+ *      that counts it. What mach_absolute_time does execute is a seqcount
+ *      around CNTVCT_EL0 and a multiply by constants the kernel published in
+ *      the commpage:
+ *
+ *        ldrb w2, [x3, #8]    ; x3 = 0xFFFFFC088, the commpage timebase block
+ *        ...                  ; w2 selects the conversion (0, 2, 3)
+ *        isb
+ *        ldr  x1, [x3]        ; validity counter, first read
+ *        mrs  x0, cntvct_el0  ; the generic counter
+ *        ldr  x2, [x3]        ; and its recheck
+ *        cmp  x1, x2
+ *
+ *      So the guest learns the tick period from a page we synthesize, not from
+ *      a register, and the counter it does read is already answered. Under
+ *      CONFIG_USER_ONLY, target/arm/helper.c registers CNTVCT_EL0 with
+ *      .access = PL0_R -- "in user-mode most of the generic timer registers are
+ *      inaccessible however modern kernels (4.12+) allow access to
+ *      cntvct_el0" -- and reads it as cpu_get_clock() /
+ *      gt_cntfrq_period_ns(cpu), which is the host monotonic clock in
+ *      nanoseconds, because a user-mode CPU lands on GTIMER_DEFAULT_HZ and a
+ *      period of 1 ns. A commpage that publishes a multiplier of 1, and a
+ *      mach_timebase_info of {1, 1}, is then exactly right: mach_absolute_time
+ *      counts host nanoseconds. Bending an emulator property to match Apple's
+ *      24 MHz would be rearranging the emulator to match a number nothing in
+ *      the guest reads.
+ *
+ * Both counter views libsystem_kernel executes are there for the CPU this
+ * defaults to: CNTVCTSS_EL0 is registered from its own table
+ * (gen_timer_ecv_cp_reginfo) when aa64_ecv_traps holds, and -cpu max sets
+ * ID_AA64MMFR0.ECV to 2, which is what aa64_ecv_traps reads. What still wants a
+ * guest that can execute two reads is the end-to-end number -- that the value
+ * tracks the host clock -- and the order of operations at startup, because the
+ * mode byte at commpage+0xC090 has three arms (0, 2, 3) and 0 means "not
+ * initialised yet" and takes the trap path, so the block has to be filled
+ * before the first mach_absolute_time rather than lazily.
+ */
+
+void fork_start(void)
+{
+    /* Phase 4 (threads, fork/vfork) fills this in; the stub keeps the link
+     * honest about what a fork of a guest process has to do. */
+}
+
+void fork_end(pid_t pid)
+{
+    (void)pid;
+}
+
+static void usage(void)
+{
+    printf("Usage: qemu-aarch64-darwin [options] program [args...]\n"
+           "Options:\n"
+           "-h       show this help\n"
+           "-version print version\n"
+           "-cpu MODEL   guest CPU model (default: " DARWIN_DEFAULT_CPU_MODEL ")\n"
+           "-L PREFIX    guest sysroot: the extracted seed prefix that a\n"
+           "             Darwin absolute path resolves under\n"
+           "-E VAR=VAL   set an environment variable for the guest\n"
+           "-U VAR       unset an environment variable for the guest\n"
+           "-d LOGFLAGS  enable QEMU logging\n"
+           "-D FILE      log to FILE\n"
+           "-one-insn-per-tb  one guest instruction per translation block\n"
+           "\n"
+           "The program must be a Mach-O arm64/arm64e binary from the guest\n"
+           "sysroot. See docs/research/DARWIN-USER.md for what is emulated.\n");
+    exit(1);
+}
+
+static void version(void)
+{
+    printf("qemu-aarch64-darwin version %s\n", QEMU_VERSION);
+    printf("Copyright (c) 2025 the mBoot authors\n");
+    printf(QEMU_COPYRIGHT "\n");
+    printf("  guest page size : %d bytes\n", DARWIN_TARGET_PAGE_SIZE);
+    printf("  default cpu     : %s (FEAT_PAuth)\n", DARWIN_DEFAULT_CPU_MODEL);
+    exit(0);
+}
+
+int main(int argc, char **argv)
+{
+    const char *filename;
+    const char *cpu_model;
+    const char *log_file = NULL;
+    const char *log_mask = NULL;
+    CPUArchState *env;
+    CPUState *cpu;
+    int argi, host_page_size;
+    const char *r;
+    char **target_environ, **wrk;
+    envlist_t *envlist;
+
+    if (argc <= 1) {
+        usage();
+    }
+
+    error_init(argv[0]);
+    module_call_init(MODULE_INIT_TRACE);
+    qemu_init_cpu_list();
+    module_call_init(MODULE_INIT_QOM);
+
+    envlist = envlist_create();
+    for (wrk = environ; *wrk != NULL; wrk++) {
+        continue;
+    }
+    while (wrk != environ) {
+        wrk--;
+        (void) envlist_setenv(envlist, *wrk);
+    }
+
+    /*
+     * The host page size stays the host page size. A 16 KiB guest page on a
+     * 4 KiB host is the normal direction for QEMU user mode (guest pages
+     * larger than host pages work; the reverse needs reserved_va); rounding
+     * the host up here would be the wrong cure and is what linux-user does
+     * for 32-bit guests only.
+     */
+    qemu_host_page_size = qemu_real_host_page_size();
+    qemu_host_page_mask = -qemu_host_page_size;
+
+    cpu_model = NULL;
+    qemu_add_opts(&qemu_trace_opts);
+    qemu_plugin_add_opts();
+
+    argi = 1;
+    for (;;) {
+        if (argi >= argc) {
+            break;
+        }
+        r = argv[argi];
+        if (r[0] != '-') {
+            break;
+        }
+        argi++;
+        r++;
+        if (!strcmp(r, "-")) {
+            break;
+        } else if (!strcmp(r, "h") || !strcmp(r, "-help") || !strcmp(r, "help")) {
+            usage();
+        } else if (!strcmp(r, "version") || !strcmp(r, "-version")) {
+            version();
+        } else if (!strcmp(r, "d")) {
+            if (argi >= argc) {
+                break;
+            }
+            log_mask = argv[argi++];
+        } else if (!strcmp(r, "D")) {
+            if (argi >= argc) {
+                break;
+            }
+            log_file = argv[argi++];
+        } else if (!strcmp(r, "E")) {
+            r = argv[argi++];
+            if (envlist_setenv(envlist, r) != 0) {
+                usage();
+            }
+        } else if (!strcmp(r, "U")) {
+            r = argv[argi++];
+            if (envlist_unsetenv(envlist, r) != 0) {
+                usage();
+            }
+        } else if (!strcmp(r, "L")) {
+            darwin_prefix = argv[argi++];
+        } else if (!strcmp(r, "cpu")) {
+            cpu_model = argv[argi++];
+            if (is_help_option(cpu_model)) {
+                /* list_cpus() is the softmmu one; naming the default is enough
+                 * here because only "max" is a useful answer. */
+                printf("max\n");
+                exit(1);
+            }
+        } else if (!strcmp(r, "one-insn-per-tb") || !strcmp(r, "singlestep")) {
+            opt_one_insn_per_tb = true;
+        } else if (!strcmp(r, "plugin")) {
+#ifdef CONFIG_PLUGIN
+            r = argv[argi++];
+            qemu_plugin_opt_parse(r, &plugins);
+#else
+            error_report("plugins are not enabled in this build");
+            exit(1);
+#endif
+        } else {
+            usage();
+        }
+    }
+
+    /* init debug */
+    {
+        int mask = 0;
+        if (log_mask) {
+            mask = qemu_str_to_log_mask(log_mask);
+            if (!mask) {
+                qemu_print_log_usage(stdout);
+                exit(1);
+            }
+        }
+        qemu_set_log_filename_flags(log_file, mask, &error_fatal);
+    }
+
+    if (argi >= argc) {
+        usage();
+    }
+    filename = argv[argi];
+
+    if (!trace_init_backends()) {
+        exit(1);
+    }
+    trace_init_file();
+#ifdef CONFIG_PLUGIN
+    qemu_plugin_load_list(&plugins, &error_fatal);
+#endif
+
+    /* Search the sysroot prefix for a guest path. */
+    init_paths(darwin_prefix);
+
+    if (cpu_model == NULL) {
+        cpu_model = DARWIN_DEFAULT_CPU_MODEL;
+    }
+
+    {
+        char *cpu_type = g_strdup(cpu_model);
+        const char *type = parse_cpu_option(cpu_type);
+
+        /* init tcg before creating CPUs, as it decides the page settings */
+        AccelState *accel = current_accel();
+        AccelClass *ac = ACCEL_GET_CLASS(accel);
+
+        accel_init_interfaces(ac);
+        object_property_set_bool(OBJECT(accel), "one-insn-per-tb",
+                                 opt_one_insn_per_tb, &error_abort);
+        ac->init_machine(accel, NULL);
+
+        /*
+         * Nothing to decide about the page size: it is 16 KiB, fixed, in
+         * target/arm/cpu-param.h. These two calls only do something for a
+         * target with TARGET_PAGE_BITS_VARY, and calling them anyway keeps
+         * this file honest if that ever changes here -- but they must not
+         * become the reason a Darwin guest runs on the wrong page size, which
+         * is why they are not written as if they mattered.
+         */
+        host_page_size = qemu_real_host_page_size();
+        set_preferred_target_page_bits(ctz32(host_page_size));
+        finalize_target_page_bits();
+
+        cpu = cpu_create(type);
+        g_free(cpu_type);
+    }
+    env = cpu_env(cpu);
+    cpu_reset(cpu);
+    thread_cpu = cpu;
+    /* The loader writes the guest registers through env; it is the next commit. */
+    (void)env;
+
+    {
+        Error *err = NULL;
+        qcrypto_init(&err);
+        if (err) {
+            error_reportf_err(err, "cannot initialize crypto: ");
+            exit(1);
+        }
+    }
+
+    target_environ = envlist_to_environ(envlist, NULL);
+    envlist_free(envlist);
+
+    /*
+     * The Mach-O loader. It is not written yet, and saying so here is the
+     * whole point of this commit: everything above -- the target, the build
+     * wiring, the CPU with pointer authentication -- is in place, and the
+     * next commit puts the image loader behind this line.
+     */
+    error_report("darwin-user: cannot load %s: the Mach-O loader is not implemented yet",
+                 filename);
+    fprintf(stderr,
+            "darwin-user: TCG and a %s CPU with %d byte guest pages are up.\n"
+            "darwin-user: see docs/research/DARWIN-USER.md, Phase 1.\n",
+            cpu_model, (int)DARWIN_TARGET_PAGE_SIZE);
+
+    for (wrk = target_environ; *wrk; wrk++) {
+        g_free(*wrk);
+    }
+    g_free(target_environ);
+
+    exit(1);
+}
