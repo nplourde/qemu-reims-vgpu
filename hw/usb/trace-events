@@ -404,3 +404,15 @@ usb_vmapple_tablet_report(uint8_t buttons, uint16_t x, uint16_t y, int16_t wheel
 usb_vmapple_tablet_queue_full(void) "queue full"
 usb_vmapple_tablet_get_report(uint8_t type, uint8_t id) "type %u id %u"
 usb_vmapple_tablet_set_report(uint8_t id, uint8_t value) "feature %u value %u"
+
+# dev-bt-hci.c
+usb_bt_hci_command(uint16_t opcode, int len) "opcode 0x%04x len %d"
+usb_bt_hci_event(uint8_t code, long len) "event 0x%02x len %ld"
+usb_bt_hci_acl_in(long len) "len %ld"
+usb_bt_hci_acl_out(size_t len) "len %zu"
+usb_bt_hci_dropped(uint8_t type, long len) "packet type 0x%02x len %ld"
+usb_bt_hci_mtk_out(size_t len) "len %zu"
+usb_bt_hci_unknown_control(int request, int value, int index, int length) "request 0x%04x value 0x%04x index 0x%04x length %d"
+usb_bt_hci_mtk_reg_read(uint32_t reg, uint32_t value) "reg 0x%08x value 0x%08x"
+usb_bt_hci_mtk_uhw_write(uint32_t reg, uint32_t value) "reg 0x%08x value 0x%08x"
+usb_bt_hci_wmt(uint8_t op, int arg) "op 0x%02x first payload byte %d"

@@ -110,6 +110,11 @@ config USB_SERIAL
     default y
     depends on USB
 
+config USB_BT_HCI
+    bool
+    default y
+    depends on USB
+
 config USB_NETWORK
     bool
     default y
