@@ -2,13 +2,28 @@
  * Darwin syscall census.
  *
  * Counts the system-call traps a macOS guest actually takes, so we know
- * what a user-mode emulator would have to implement. On Apple silicon
- * every Darwin system call leaves userland through one of two AArch64
- * traps: "svc #0x80" for the unix/BSD class (call number in x16) and
- * "svc #0x81" for Mach traps (mach trap id in x16). We match those two
- * encodings at translation time and, at execution time, record the call
- * number, the argument registers, and the caller (the link register,
- * which points just after the bl into the libSystem stub).
+ * what a user-mode emulator would have to implement. On Apple silicon every
+ * Darwin system call leaves userland through "svc #0x80", and XNU's
+ * handle_synchronous()/handle_svc() (osfmk/arm64/sleh.c:2291, xnu-12377)
+ * never looks at the svc immediate: the class is the low 32 bits of x16
+ * read as a signed int (sleh.c:2304, trap_no < 0 is a Mach trap), with
+ * PLATFORM_SYSCALL_TRAP_NO = 0x80000000 (osfmk/arm64/proc_reg.h:2777)
+ * checked first. The split below matches that exactly. The "svc #0x81"
+ * encoding, the historical iOS Mach selector, matches translation-wise too
+ * and takes the same x16-derived class, because the kernel would give it
+ * one as well.
+ *
+ * Kernel-side note: the kernel executes svc #0x80 itself - _preempt_self
+ * (osfmk/arm/commpage/commpage_asm.s:490) makes the pfz_exit trap (-58)
+ * for the PFZ dequeue loop - so not every count is a userland call. Each
+ * site records the svc's pc: kernel text sits at or above
+ * 0xfffffe0000000000 and userland (libSystem stubs, the PFZ region) does
+ * not, so the reader tells the two apart without the plugin guessing.
+ *
+ * We match those encodings at translation time and, at execution time,
+ * record the call number, the argument registers, and the caller (pc and
+ * the link register, which points just after the bl into the libSystem
+ * stub).
  *
  * Process attribution: the Darwin TID-ULCB pointer lives in
  * tpidrro_el0, which the aarch64 GDB register interface does not expose,
@@ -40,14 +55,31 @@
 
 QEMU_PLUGIN_EXPORT int qemu_plugin_version = QEMU_PLUGIN_VERSION;
 
-/* svc #0x80 (unix/BSD syscall class) and svc #0x81 (Mach trap). */
+/* svc #0x80, and the historical iOS Mach selector #0x81. The kernel does
+ * not read the immediate; both take the x16 class split below. */
 #define SVC_UNIX 0xd4001001u
 #define SVC_MACH 0xd4001021u
 
 #define CLASS_UNIX 0
 #define CLASS_MACH 1
-#define NUM_CLASS  2
-#define CLASS_NAME(c) ((c) == CLASS_UNIX ? "unix" : "mach")
+#define CLASS_PLATFORM 2
+#define NUM_CLASS  3
+#define CLASS_NAME(c) ((c) == CLASS_UNIX ? "unix" : \
+                       (c) == CLASS_MACH ? "mach" : "plat")
+
+/*
+ * XNU's own class decode: the low 32 bits of x16 as a signed int, with
+ * PLATFORM_SYSCALL_TRAP_NO first (sleh.c:2306, proc_reg.h:2777).
+ */
+static unsigned int class_of_x16(uint64_t x16)
+{
+    int32_t trap = (int32_t)(uint32_t)x16;
+
+    if (trap == (int32_t)0x80000000u) {
+        return CLASS_PLATFORM;
+    }
+    return trap < 0 ? CLASS_MACH : CLASS_UNIX;
+}
 
 /* Argument registers we snapshot per call (x0..x7 by default). */
 #define MAX_ARGS 8
@@ -63,6 +95,7 @@ static unsigned int opt_args = 6;
 static char *opt_out;
 
 struct caller_site {
+    gulong pc;  /* the svc itself: kernel text is >= 0xfffffe..., user is not */
     gulong lr;
     gulong count;
 };
@@ -91,7 +124,16 @@ static struct qemu_plugin_register *reg_x16;
 static struct qemu_plugin_register *reg_lr;
 static struct qemu_plugin_register *reg_args[MAX_ARGS];
 
-static GByteArray *readbuf;
+/*
+ * The register scratch buffer is per-thread. vCPU exec callbacks run on the
+ * vCPU threads without serialization, and qemu_plugin_read_register appends
+ * into the buffer it is handed: one shared buffer let two CPUs trap at once
+ * and read 16 bytes for an 8-byte register. (Measured 2026-12-12: XNU's own
+ * _preempt_self, osfmk/arm/commpage/commpage_asm.s:490, executes svc #0x80
+ * with x16 = -58 (pfz_exit); with 8 vCPUs two of them raced on the shared
+ * buffer and the length assert aborted the whole guest.)
+ */
+static __thread GByteArray *readbuf;
 
 /* ------------------------------------------------------------------ */
 /* Helpers                                                            */
@@ -148,13 +190,23 @@ static struct call_stat *lookup_stat(unsigned int class, uint64_t number)
 
 static uint64_t read_reg(struct qemu_plugin_register *reg)
 {
+    uint64_t v = 0;
+    gsize len;
+
+    if (!readbuf) {
+        readbuf = g_byte_array_new();
+    }
     g_byte_array_set_size(readbuf, 0);
     if (!qemu_plugin_read_register(reg, readbuf)) {
         return 0;
     }
-    g_assert(readbuf->len <= sizeof(guint64));
-    uint64_t v = 0;
-    memcpy(&v, readbuf->data, readbuf->len);
+    /*
+     * Every register this plugin reads is 8 bytes. Ask for at most that
+     * rather than assert on it: a plugin aborting takes the guest with it,
+     * and a census has no right to spend the subject to make its point.
+     */
+    len = readbuf->len > sizeof(v) ? sizeof(v) : readbuf->len;
+    memcpy(&v, readbuf->data, len);
     return GUINT64_FROM_LE(v);
 }
 
@@ -177,9 +229,9 @@ static void bump_vcpu_total(unsigned int vcpu_index)
 
 static void vcpu_insn_exec(unsigned int vcpu_index, void *userdata)
 {
-    unsigned int class = GPOINTER_TO_UINT(userdata);
     struct call_stat *st;
-    uint64_t number, lr;
+    uint64_t number, lr, pc;
+    unsigned int class;
     uint64_t args[MAX_ARGS];
     int i, nargs = opt_args;
 
@@ -189,6 +241,13 @@ static void vcpu_insn_exec(unsigned int vcpu_index, void *userdata)
 
     number = read_reg(reg_x16);
     lr = read_reg(reg_lr);
+    /* pc is the translation-time vaddr of this svc, carried in userdata:
+     * the GDB "pc" register reads stale during a TB (it lags to the TB
+     * entry, measured 2026-12-12 on the smoke: a svc at +0xc reported the
+     * TB's first word), and the svc address is static anyway. */
+    pc = (uintptr_t)userdata;
+    class = class_of_x16(number);
+    number = (uint32_t)number;  /* the kernel keys on the low 32 as well */
     for (i = 0; i < nargs; i++) {
         args[i] = reg_args[i] ? read_reg(reg_args[i]) : 0;
     }
@@ -201,11 +260,12 @@ static void vcpu_insn_exec(unsigned int vcpu_index, void *userdata)
         /* linear probe: new site or existing hit */
         int j;
         for (j = 0; j < st->caller_count; j++) {
-            if (st->sites[j].lr == lr) {
+            if (st->sites[j].pc == pc) {
                 break;
             }
         }
         if (j == st->caller_count) {
+            st->sites[j].pc = pc;
             st->sites[j].lr = lr;
             st->caller_count++;
         }
@@ -234,9 +294,6 @@ static void vcpu_init(unsigned int vcpu_index, void *userdata)
     qemu_plugin_reg_descriptor *d;
     int i, a;
 
-    if (!readbuf) {
-        readbuf = g_byte_array_new();
-    }
     if (!regs->len) {
         report_error("no registers exposed to plugins\n");
         return;
@@ -296,7 +353,7 @@ static void vcpu_tb_trans(struct qemu_plugin_tb *tb, void *userdata)
 
         qemu_plugin_register_vcpu_insn_exec_cb(
             insn, vcpu_insn_exec, QEMU_PLUGIN_CB_R_REGS,
-            GUINT_TO_POINTER(class));
+            GSIZE_TO_POINTER((gsize)qemu_plugin_insn_vaddr(insn)));
     }
 }
 
@@ -352,8 +409,10 @@ static void emit_report(void)
     g_ptr_array_sort(arr, sort_by_count);
 
     g_string_append_printf(
-        s, "darwin-census: unix traps: %lu, mach traps: %lu, distinct: %u\n",
-        class_total[CLASS_UNIX], class_total[CLASS_MACH], arr->len);
+        s, "darwin-census: unix traps: %lu, mach traps: %lu, plat traps: %lu, "
+           "distinct: %u\n",
+        class_total[CLASS_UNIX], class_total[CLASS_MACH],
+        class_total[CLASS_PLATFORM], arr->len);
     g_string_append(
         s, "darwin-census: attribution is per-vCPU: tpidrro_el0 (the Darwin "
            "TID-ULCB pointer) is not exposed through the aarch64 GDB "
@@ -370,23 +429,34 @@ static void emit_report(void)
     }
 
     g_string_append(s,
-        "  count  class number         callers (lr, count)\n");
+        "  count  class number         svc pc        caller lr      (count)\n");
     for (i = 0; i < (int)arr->len; i++) {
         unsigned int j;
+        char numbuf[24];
         st = g_ptr_array_index(arr, i);
-        g_string_append_printf(s, "%7lu  %-4s %5" PRIu64 "  0x%012" PRIx64,
+        if (st->key.class == CLASS_MACH) {
+            g_snprintf(numbuf, sizeof(numbuf), "%" PRId32,
+                       (int32_t)st->key.number);
+        } else {
+            g_snprintf(numbuf, sizeof(numbuf), "%" PRIu32,
+                       (uint32_t)st->key.number);
+        }
+        g_string_append_printf(s, "%7lu  %-4s %5s  0x%012" PRIx64
+                               "  0x%012" PRIx64 " (%lu)",
                                st->count, CLASS_NAME(st->key.class),
-                               st->key.number,
-                               st->caller_count ? st->sites[0].lr : 0);
+                               numbuf,
+                               st->caller_count ? st->sites[0].pc : 0,
+                               st->caller_count ? st->sites[0].lr : 0,
+                               st->sites[0].count);
         if (st->caller_count > 1) {
-            g_string_append_printf(s, " (+%lu more)",
-                                   st->caller_count - 1);
+            g_string_append_printf(s, " +%lu more", st->caller_count - 1);
         }
         g_string_append_c(s, '\n');
         for (j = 1; j < st->caller_count && j < 4; j++) {
             g_string_append_printf(s, "                             "
-                                   "0x%012" PRIx64 " (%lu)\n",
-                                   st->sites[j].lr, st->sites[j].count);
+                                   "0x%012" PRIx64 "  0x%012" PRIx64 " (%lu)\n",
+                                   st->sites[j].pc, st->sites[j].lr,
+                                   st->sites[j].count);
         }
         if (st->args && st->args->len) {
             g_string_append(s, "        args:");
