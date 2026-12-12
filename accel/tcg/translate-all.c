@@ -508,7 +508,11 @@ TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s)
      * to it, so this is a reachability fact, unlike the entry spy in target/arm:
      * gen_goto_tb links blocks inside generated code, and a linked callee never
      * passes back through cpu_tb_exec, where the entry hook sits.
+     *
+     * Softmmu only, for the same reason as the entry hook: the report reads the
+     * watched bytes through the guest address space, which user mode has none of.
      */
+#ifndef CONFIG_USER_ONLY
     {
         extern void mboot_tb_spy_tb(CPUState *cs, vaddr pc, uint32_t size,
                                     uint32_t icount);
@@ -522,6 +526,7 @@ TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s)
         mboot_tb_spy_tb(cpu, s.pc, tb->size, tb->icount);
         mboot_tb_spy_probe(cpu, s.pc, tb->size);
     }
+#endif
 
     /*
      * If the TB is not associated with a physical RAM page then it must be

@@ -434,9 +434,19 @@ cpu_tb_exec(CPUState *cpu, TranslationBlock *itb, int *tb_exit)
     TranslationBlock *last_tb;
     const void *tb_ptr = itb->tc.ptr;
 
-    /* mboot: per-TB entry spy, implemented in target/arm/helper.c */
+    /*
+     * mboot: per-TB entry spy, implemented in target/arm/helper.c.
+     *
+     * Softmmu only. The spy answers "what is at this guest address" through
+     * the guest address space, and a user-mode CPU has none; the equivalent
+     * question in a user-mode run is what a TCG plugin answers
+     * (contrib/plugins/darwin-census.c), so nothing here is missing for the
+     * Darwin target.
+     */
+#ifndef CONFIG_USER_ONLY
     extern void mboot_tb_spy(CPUState *cs);
     mboot_tb_spy(cpu);
+#endif
 
     if (qemu_loglevel_mask(CPU_LOG_TB_CPU | CPU_LOG_EXEC)) {
         log_cpu_exec(log_pc(cpu, itb), cpu, itb);
