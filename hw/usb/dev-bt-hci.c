@@ -2,14 +2,23 @@
  * usb-bt-hci: a USB Bluetooth controller backed by a host controller
  *
  * The guest sees a USB Bluetooth dongle; its HCI traffic goes to a host
- * controller through Linux's HCI user channel (HCI_CHANNEL_USER), which
- * gives this device the controller alone while it holds the socket and
- * hands it back to the host's stack when it closes it. The host's driver
- * (btusb, with its vendor setup: firmware and all) keeps the hardware: the
- * guest's resets, SET_INTERFACE requests and vendor requests never reach
- * it. Commands come on EP0 (class requests), events go out on EP1 IN,
- * ACL data on EP2. SCO over the isochronous interface is not carried: its
- * endpoints answer empty.
+ * controller, by one of two backends:
+ *
+ * - usbfs=: the host's USB Bluetooth adapter itself, through its usbfs file
+ *   (/dev/bus/usb/BBB/DDD, or one passed with getfd), which needs no
+ *   privilege beyond opening that file. The device takes the adapter's
+ *   interfaces from the host's driver (btusb), which has set the adapter
+ *   up, firmware and all, and which leaves it set up when it lets go; it
+ *   relays raw HCI over the adapter's endpoints, and hands the interfaces
+ *   back to the host's driver when it goes away or QEMU exits.
+ * - hci= or fd=: Linux's HCI user channel (HCI_CHANNEL_USER) of a host
+ *   controller, which gives this device the controller alone while it holds
+ *   the socket, and which needs CAP_NET_ADMIN.
+ *
+ * Either way the guest's resets, SET_INTERFACE requests and vendor requests
+ * never reach the hardware. Commands come on EP0 (class requests), events
+ * go out on EP1 IN, ACL data on EP2. SCO over the isochronous interface is
+ * not carried: its endpoints answer empty.
  *
  * The descriptors are a MediaTek MT7921's, with the IDs of an MT7922
  * module (13d3:3568), which macOS's bluetoothd drives as a supported
@@ -24,6 +33,7 @@
 #include "qemu/osdep.h"
 #include <sys/ioctl.h>
 #include <sys/uio.h>
+#include <linux/usbdevice_fs.h>
 #include "qapi/error.h"
 #include "qemu/error-report.h"
 #include "qemu/main-loop.h"
@@ -34,6 +44,7 @@
 #include "hw/usb/usb.h"
 #include "migration/vmstate.h"
 #include "monitor/monitor.h"
+#include "system/system.h"
 #include "desc.h"
 #include "qom/object.h"
 #include "trace.h"
@@ -100,12 +111,19 @@ static const struct {
 #define HCI_ISODATA_PKT  0x05
 
 #define HCI_EVENT_HDR_SIZE  2
+#define HCI_EVENT_MAX       (HCI_EVENT_HDR_SIZE + 0xff)
 #define HCI_ACL_HDR_SIZE    4
 #define HCI_ACL_MAX         (HCI_ACL_HDR_SIZE + 0xffff)
 
 /* packets queued toward the guest, per queue, before the socket is no
  * longer read */
 #define BT_QUEUE_MAX     256
+
+/* usbfs: ACL transfers kept in flight from the adapter, and their size */
+#define BT_USBFS_ACL_URBS  4
+#define BT_USBFS_ACL_SIZE  4096
+/* the adapter's interfaces, at most, that the device takes */
+#define BT_USBFS_IFACES    8
 
 #define EP_EVT   1
 #define EP_ACL   2
@@ -127,14 +145,29 @@ typedef struct BtQueue {
     unsigned count;
 } BtQueue;
 
+enum { BT_URB_EVT, BT_URB_ACL, BT_URB_OUT };
+
+/* a transfer to or from the host adapter, over usbfs */
+typedef struct BtUrb {
+    USBBtHciState *s;
+    int kind;
+    bool busy;
+    uint8_t *buf;
+    QLIST_ENTRY(BtUrb) next;
+    struct usbdevfs_urb urb;    /* last: it ends in a flexible array */
+} BtUrb;
+
 struct USBBtHciState {
     USBDevice dev;
 
     /* properties */
     uint32_t hci;
     char *fd_name;
+    char *usbfs_name;
 
+    /* the HCI socket, or the adapter's usbfs file where usbfs */
     int fd;
+    bool usbfs;
     bool reading;
     USBEndpoint *ep_evt;
     USBEndpoint *ep_acl;
@@ -151,7 +184,28 @@ struct USBBtHciState {
     /* WMT answers, by op, waiting for the guest's read */
     uint8_t wmt_reply[MTK_WMT_REPLIES];
     unsigned wmt_replies;
+
+    /* usbfs: the adapter's interfaces, endpoints and transfers */
+    unsigned usbfs_ifaces;
+    uint8_t ep_int_in;
+    uint8_t ep_bulk_in;
+    uint8_t ep_bulk_out;
+    uint16_t int_mps;
+    bool usbfs_gone;
+    BtUrb *evt_urb;
+    BtUrb *acl_urbs[BT_USBFS_ACL_URBS];
+    QLIST_HEAD(, BtUrb) out_urbs;
+    /* what came in so far of an event, and of ACL */
+    uint8_t evt_in[HCI_EVENT_MAX];
+    size_t evt_in_len;
+    uint8_t *acl_in;
+    size_t acl_in_len;
+    Notifier exit;
 };
+
+static void usbfs_resume(USBBtHciState *s);
+static void usbfs_send(USBBtHciState *s, uint8_t type, const uint8_t *data,
+                       size_t len);
 
 enum {
     STR_MANUFACTURER = 1,
@@ -320,6 +374,14 @@ static void usb_bt_hci_set_reading(USBBtHciState *s, bool on)
         return;
     }
     s->reading = on;
+    if (s->usbfs) {
+        /* transfers from the adapter that completed while the guest's
+         * queues were full wait to go again */
+        if (on) {
+            usbfs_resume(s);
+        }
+        return;
+    }
     qemu_set_fd_handler(s->fd, on ? usb_bt_hci_read : NULL, NULL, s);
 }
 
@@ -375,6 +437,10 @@ static void usb_bt_hci_send(USBBtHciState *s, uint8_t type,
     ssize_t ret;
 
     if (s->fd < 0) {
+        return;
+    }
+    if (s->usbfs) {
+        usbfs_send(s, type, data, len);
         return;
     }
     ret = RETRY_ON_EINTR(writev(s->fd, iov, 2));
@@ -592,6 +658,386 @@ stall:
     p->status = USB_RET_STALL;
 }
 
+
+/*
+ * The usbfs backend. The adapter's HCI is the guest's as USB carries it:
+ * commands in class requests on EP0, events on its interrupt IN endpoint,
+ * ACL on its bulk endpoints. An event comes in pieces of the interrupt
+ * endpoint's packet size, and ACL as a stream that a transfer can end in
+ * the middle of, so both are put back together by their headers before
+ * they are queued for the guest, as btusb does.
+ */
+
+static void usbfs_deliver(USBBtHciState *s, bool evt, const uint8_t *pkt,
+                          size_t len)
+{
+    if (!s->dev.attached || s->dev.configuration == 0) {
+        return;
+    }
+    if (evt) {
+        trace_usb_bt_hci_event(pkt[0], len);
+        bt_queue_push(s, &s->evt, s->ep_evt, pkt, len);
+    } else {
+        trace_usb_bt_hci_acl_in(len);
+        bt_queue_push(s, &s->acl, s->ep_acl, pkt, len);
+    }
+}
+
+static void usbfs_gather(USBBtHciState *s, bool evt, const uint8_t *data,
+                         size_t n)
+{
+    uint8_t *buf = evt ? s->evt_in : s->acl_in;
+    size_t *len = evt ? &s->evt_in_len : &s->acl_in_len;
+    size_t hdr = evt ? HCI_EVENT_HDR_SIZE : HCI_ACL_HDR_SIZE;
+
+    while (n) {
+        size_t whole = *len < hdr ? hdr :
+            hdr + (evt ? buf[1] : lduw_le_p(buf + 2));
+        size_t take = MIN(n, whole - *len);
+
+        memcpy(buf + *len, data, take);
+        *len += take;
+        data += take;
+        n -= take;
+        if (*len >= hdr &&
+            *len == hdr + (evt ? buf[1] : lduw_le_p(buf + 2))) {
+            usbfs_deliver(s, evt, buf, *len);
+            *len = 0;
+        }
+    }
+}
+
+static void usbfs_gone(USBBtHciState *s, int err)
+{
+    if (s->usbfs_gone) {
+        return;
+    }
+    s->usbfs_gone = true;
+    qemu_set_fd_handler(s->fd, NULL, NULL, NULL);
+    error_report("usb-bt-hci: the host's Bluetooth adapter is gone (%s); "
+                 "the guest's controller no longer answers", strerror(err));
+}
+
+static void usbfs_submit(USBBtHciState *s, BtUrb *u)
+{
+    if (s->usbfs_gone || u->busy) {
+        return;
+    }
+    u->urb.status = 0;
+    u->urb.actual_length = 0;
+    if (ioctl(s->fd, USBDEVFS_SUBMITURB, &u->urb) < 0) {
+        if (errno == ENODEV || errno == ESHUTDOWN) {
+            usbfs_gone(s, errno);
+        } else {
+            warn_report_once("usb-bt-hci: a transfer to the host's adapter "
+                             "failed: %s", strerror(errno));
+        }
+        return;
+    }
+    u->busy = true;
+}
+
+static BtUrb *usbfs_urb_new(USBBtHciState *s, int kind, uint8_t type,
+                            uint8_t ep, size_t size)
+{
+    BtUrb *u = g_new0(BtUrb, 1);
+
+    u->s = s;
+    u->kind = kind;
+    u->buf = g_malloc(size);
+    u->urb.type = type;
+    u->urb.endpoint = ep;
+    u->urb.buffer = u->buf;
+    u->urb.buffer_length = size;
+    u->urb.usercontext = u;
+    return u;
+}
+
+static void usbfs_urb_free(BtUrb *u)
+{
+    if (u) {
+        g_free(u->buf);
+        g_free(u);
+    }
+}
+
+static void usbfs_resume(USBBtHciState *s)
+{
+    unsigned i;
+
+    usbfs_submit(s, s->evt_urb);
+    for (i = 0; i < BT_USBFS_ACL_URBS; i++) {
+        usbfs_submit(s, s->acl_urbs[i]);
+    }
+}
+
+static void usbfs_send(USBBtHciState *s, uint8_t type, const uint8_t *data,
+                       size_t len)
+{
+    BtUrb *u;
+
+    if (s->usbfs_gone) {
+        return;
+    }
+    switch (type) {
+    case HCI_COMMAND_PKT:
+        /* the setup packet first: a class request to the device */
+        u = usbfs_urb_new(s, BT_URB_OUT, USBDEVFS_URB_TYPE_CONTROL, 0,
+                          8 + len);
+        u->buf[0] = USB_DIR_OUT | USB_TYPE_CLASS | USB_RECIP_DEVICE;
+        u->buf[1] = 0;
+        stw_le_p(u->buf + 2, 0);
+        stw_le_p(u->buf + 4, 0);
+        stw_le_p(u->buf + 6, len);
+        memcpy(u->buf + 8, data, len);
+        break;
+    case HCI_ACLDATA_PKT:
+        u = usbfs_urb_new(s, BT_URB_OUT, USBDEVFS_URB_TYPE_BULK,
+                          s->ep_bulk_out, len);
+        memcpy(u->buf, data, len);
+        break;
+    default:
+        return;
+    }
+    usbfs_submit(s, u);
+    if (!u->busy) {
+        usbfs_urb_free(u);
+        return;
+    }
+    QLIST_INSERT_HEAD(&s->out_urbs, u, next);
+}
+
+static void usbfs_reap(void *opaque)
+{
+    USBBtHciState *s = opaque;
+
+    while (!s->usbfs_gone) {
+        struct usbdevfs_urb *urb;
+        BtUrb *u;
+
+        if (ioctl(s->fd, USBDEVFS_REAPURBNDELAY, &urb) < 0) {
+            if (errno != EAGAIN && errno != EINTR) {
+                usbfs_gone(s, errno);
+            }
+            return;
+        }
+        u = urb->usercontext;
+        u->busy = false;
+        if (urb->status == -ENODEV || urb->status == -ESHUTDOWN) {
+            usbfs_gone(s, -urb->status);
+        } else if (urb->status && urb->status != -EREMOTEIO) {
+            trace_usb_bt_hci_usbfs_urb_error(urb->endpoint, urb->status);
+        }
+        if (u->kind == BT_URB_OUT) {
+            QLIST_REMOVE(u, next);
+            usbfs_urb_free(u);
+            continue;
+        }
+        if (urb->status == 0 || urb->status == -EREMOTEIO) {
+            usbfs_gather(s, u->kind == BT_URB_EVT, u->buf,
+                         urb->actual_length);
+        }
+        /* while the guest's queues are full, the transfer waits */
+        if (s->reading) {
+            usbfs_submit(s, u);
+        }
+    }
+}
+
+/*
+ * The adapter's interface 0, its HCI: its interrupt IN, bulk IN and bulk OUT
+ * endpoints, from the descriptors usbfs reads back, device's then active
+ * configuration's.
+ */
+static bool usbfs_parse(USBBtHciState *s, Error **errp)
+{
+    uint8_t d[4096];
+    ssize_t n = pread(s->fd, d, sizeof(d), 0);
+    ssize_t i;
+    bool hci = false;
+
+    if (n < 18 + 9) {
+        error_setg(errp, "usb-bt-hci: cannot read the adapter's descriptors");
+        return false;
+    }
+    s->usbfs_ifaces = MIN(d[18 + 4], BT_USBFS_IFACES);
+    for (i = 18; i + 2 <= n && d[i] >= 2 && i + d[i] <= n; i += d[i]) {
+        const uint8_t *desc = d + i;
+
+        if (desc[1] == USB_DT_INTERFACE && desc[0] >= 9) {
+            hci = desc[2] == 0 && desc[3] == 0;
+            if (hci && desc[5] != USB_CLASS_WIRELESS_CONTROLLER) {
+                error_setg(errp, "usb-bt-hci: the USB device is not a "
+                           "Bluetooth adapter (its interface 0 is of class "
+                           "0x%02x)", desc[5]);
+                return false;
+            }
+        } else if (hci && desc[1] == USB_DT_ENDPOINT && desc[0] >= 7) {
+            uint8_t addr = desc[2], xfer = desc[3] & 3;
+
+            if (xfer == USB_ENDPOINT_XFER_INT && (addr & USB_DIR_IN)) {
+                s->ep_int_in = addr;
+                s->int_mps = lduw_le_p(desc + 4) & 0x7ff;
+            } else if (xfer == USB_ENDPOINT_XFER_BULK && (addr & USB_DIR_IN)) {
+                s->ep_bulk_in = addr;
+            } else if (xfer == USB_ENDPOINT_XFER_BULK) {
+                s->ep_bulk_out = addr;
+            }
+        }
+    }
+    if (!s->ep_int_in || !s->ep_bulk_in || !s->ep_bulk_out || !s->int_mps) {
+        error_setg(errp, "usb-bt-hci: the adapter's interface 0 lacks HCI's "
+                   "endpoints");
+        return false;
+    }
+    return true;
+}
+
+/* gives the adapter's interfaces back to the host's driver */
+static void usbfs_give_back(USBBtHciState *s, unsigned ifaces)
+{
+    unsigned i;
+
+    for (i = 0; i < ifaces; i++) {
+        ioctl(s->fd, USBDEVFS_RELEASEINTERFACE, &i);
+    }
+    /* btusb, bound to interface 0, takes the others itself: they answer
+     * busy, which is fine */
+    for (i = 0; i < ifaces; i++) {
+        struct usbdevfs_ioctl io = {
+            .ifno = i,
+            .ioctl_code = USBDEVFS_CONNECT,
+        };
+        ioctl(s->fd, USBDEVFS_IOCTL, &io);
+    }
+}
+
+static bool usbfs_open(USBBtHciState *s, Error **errp)
+{
+    unsigned i;
+
+    if (!usbfs_parse(s, errp)) {
+        return false;
+    }
+    for (i = 0; i < s->usbfs_ifaces; i++) {
+        struct usbdevfs_ioctl io = {
+            .ifno = i,
+            .ioctl_code = USBDEVFS_DISCONNECT,
+        };
+
+        if (ioctl(s->fd, USBDEVFS_IOCTL, &io) < 0 && errno != ENODATA) {
+            error_setg_errno(errp, errno, "usb-bt-hci: cannot take the "
+                             "adapter's interface %u from its driver", i);
+            usbfs_give_back(s, i);
+            return false;
+        }
+        if (ioctl(s->fd, USBDEVFS_CLAIMINTERFACE, &i) < 0) {
+            error_setg_errno(errp, errno, "usb-bt-hci: cannot claim the "
+                             "adapter's interface %u", i);
+            usbfs_give_back(s, i + 1);
+            return false;
+        }
+    }
+    trace_usb_bt_hci_usbfs_open(s->usbfs_ifaces, s->ep_int_in,
+                                s->ep_bulk_in, s->ep_bulk_out);
+
+    s->acl_in = g_malloc(HCI_ACL_MAX);
+    s->evt_urb = usbfs_urb_new(s, BT_URB_EVT, USBDEVFS_URB_TYPE_INTERRUPT,
+                               s->ep_int_in, s->int_mps);
+    for (i = 0; i < BT_USBFS_ACL_URBS; i++) {
+        s->acl_urbs[i] = usbfs_urb_new(s, BT_URB_ACL, USBDEVFS_URB_TYPE_BULK,
+                                       s->ep_bulk_in, BT_USBFS_ACL_SIZE);
+    }
+    qemu_set_fd_handler(s->fd, usbfs_reap, usbfs_reap, s);
+    return true;
+}
+
+/* ends the transfers in flight and gives the adapter back; at the device's
+ * end, and at QEMU's exit, which ends no device */
+static void usbfs_close(USBBtHciState *s)
+{
+    BtUrb *u, *tmp;
+    unsigned i, waits;
+    bool busy;
+
+    if (s->fd < 0) {
+        return;
+    }
+    qemu_set_fd_handler(s->fd, NULL, NULL, NULL);
+    s->reading = false;
+    if (!s->usbfs_gone) {
+        busy = s->evt_urb->busy;
+        for (i = 0; i < BT_USBFS_ACL_URBS; i++) {
+            busy |= s->acl_urbs[i]->busy;
+        }
+        busy |= !QLIST_EMPTY(&s->out_urbs);
+        if (s->evt_urb->busy) {
+            ioctl(s->fd, USBDEVFS_DISCARDURB, &s->evt_urb->urb);
+        }
+        for (i = 0; i < BT_USBFS_ACL_URBS; i++) {
+            if (s->acl_urbs[i]->busy) {
+                ioctl(s->fd, USBDEVFS_DISCARDURB, &s->acl_urbs[i]->urb);
+            }
+        }
+        QLIST_FOREACH(u, &s->out_urbs, next) {
+            ioctl(s->fd, USBDEVFS_DISCARDURB, &u->urb);
+        }
+        /* discarded transfers come back at once; a second at most */
+        for (waits = 0; busy && waits < 100; waits++) {
+            struct usbdevfs_urb *urb;
+
+            while (ioctl(s->fd, USBDEVFS_REAPURBNDELAY, &urb) == 0) {
+                ((BtUrb *)urb->usercontext)->busy = false;
+            }
+            busy = s->evt_urb->busy;
+            for (i = 0; i < BT_USBFS_ACL_URBS; i++) {
+                busy |= s->acl_urbs[i]->busy;
+            }
+            QLIST_FOREACH(u, &s->out_urbs, next) {
+                busy |= u->busy;
+            }
+            if (busy) {
+                g_usleep(10 * 1000);
+            }
+        }
+        usbfs_give_back(s, s->usbfs_ifaces);
+        trace_usb_bt_hci_usbfs_release();
+    }
+    close(s->fd);
+    s->fd = -1;
+    /* a transfer still in flight here would be written to after its free:
+     * its file is closed, which ends it first */
+    QLIST_FOREACH_SAFE(u, &s->out_urbs, next, tmp) {
+        QLIST_REMOVE(u, next);
+        usbfs_urb_free(u);
+    }
+    usbfs_urb_free(s->evt_urb);
+    s->evt_urb = NULL;
+    for (i = 0; i < BT_USBFS_ACL_URBS; i++) {
+        usbfs_urb_free(s->acl_urbs[i]);
+        s->acl_urbs[i] = NULL;
+    }
+    g_free(s->acl_in);
+    s->acl_in = NULL;
+}
+
+static void usbfs_exit(Notifier *n, void *data)
+{
+    usbfs_close(container_of(n, USBBtHciState, exit));
+}
+
+static int usbfs_fd(USBBtHciState *s, Error **errp)
+{
+    int fd;
+
+    if (s->usbfs_name[0] == '/') {
+        fd = qemu_open(s->usbfs_name, O_RDWR, errp);
+    } else {
+        fd = monitor_fd_param(monitor_cur(), s->usbfs_name, errp);
+    }
+    return fd;
+}
+
 static int usb_bt_hci_open(USBBtHciState *s, Error **errp)
 {
     struct sockaddr_hci addr = {
@@ -633,7 +1079,25 @@ static void usb_bt_hci_realize(USBDevice *dev, Error **errp)
 {
     USBBtHciState *s = USB_BT_HCI(dev);
 
-    if (s->fd_name) {
+    if (s->usbfs_name && (s->fd_name || s->hci)) {
+        error_setg(errp, "usb-bt-hci: usbfs= takes neither hci= nor fd=");
+        return;
+    }
+    if (s->usbfs_name) {
+        s->fd = usbfs_fd(s, errp);
+        if (s->fd < 0) {
+            return;
+        }
+        s->usbfs = true;
+        QLIST_INIT(&s->out_urbs);
+        if (!usbfs_open(s, errp)) {
+            close(s->fd);
+            s->fd = -1;
+            return;
+        }
+        s->exit.notify = usbfs_exit;
+        qemu_add_exit_notifier(&s->exit);
+    } else if (s->fd_name) {
         s->fd = monitor_fd_param(monitor_cur(), s->fd_name, errp);
         if (s->fd < 0) {
             return;
@@ -644,7 +1108,7 @@ static void usb_bt_hci_realize(USBDevice *dev, Error **errp)
             return;
         }
     }
-    if (!qemu_set_blocking(s->fd, false, errp)) {
+    if (!s->usbfs && !qemu_set_blocking(s->fd, false, errp)) {
         close(s->fd);
         s->fd = -1;
         return;
@@ -665,7 +1129,10 @@ static void usb_bt_hci_unrealize(USBDevice *dev)
     USBBtHciState *s = USB_BT_HCI(dev);
 
     usb_bt_hci_set_reading(s, false);
-    if (s->fd >= 0) {
+    if (s->usbfs) {
+        qemu_remove_exit_notifier(&s->exit);
+        usbfs_close(s);
+    } else if (s->fd >= 0) {
         /* the host's stack gets the controller back */
         close(s->fd);
         s->fd = -1;
@@ -689,6 +1156,7 @@ static const VMStateDescription vmstate_usb_bt_hci = {
 static const Property usb_bt_hci_properties[] = {
     DEFINE_PROP_UINT32("hci", USBBtHciState, hci, 0),
     DEFINE_PROP_STRING("fd", USBBtHciState, fd_name),
+    DEFINE_PROP_STRING("usbfs", USBBtHciState, usbfs_name),
 };
 
 static void usb_bt_hci_class_init(ObjectClass *klass, const void *data)
@@ -705,8 +1173,8 @@ static void usb_bt_hci_class_init(ObjectClass *klass, const void *data)
     uc->handle_control = usb_bt_hci_handle_control;
     uc->handle_data    = usb_bt_hci_handle_data;
     dc->vmsd = &vmstate_usb_bt_hci;
-    dc->desc = "USB Bluetooth controller on a host controller's HCI user "
-               "channel";
+    dc->desc = "USB Bluetooth controller on a host's USB Bluetooth adapter "
+               "(usbfs=) or HCI user channel (hci=, fd=)";
     device_class_set_props(dc, usb_bt_hci_properties);
     set_bit(DEVICE_CATEGORY_NETWORK, dc->categories);
 }
