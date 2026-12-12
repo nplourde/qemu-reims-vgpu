@@ -111,6 +111,11 @@ struct call_stat {
     gulong caller_count; /* total insertions into sites[] */
     struct caller_site sites[MAX_CALLERS];
     GArray *args;        /* opt_args uint64 samples, guarded by stat->lock */
+    GHashTable *selectors; /* x17 -> count for platform-class traps; the
+                            * platform selector lives in x17 (nothing else
+                            * says which platform call this is), and one
+                            * number cannot be the census of a whole class.
+                            * Guarded by stat->lock. */
     GMutex lock;
 };
 
@@ -121,6 +126,7 @@ static GMutex total_lock;
 static GArray *vcpu_totals; /* per-vCPU syscall count, grown on demand */
 
 static struct qemu_plugin_register *reg_x16;
+static struct qemu_plugin_register *reg_x17;
 static struct qemu_plugin_register *reg_lr;
 static struct qemu_plugin_register *reg_args[MAX_ARGS];
 
@@ -230,7 +236,7 @@ static void bump_vcpu_total(unsigned int vcpu_index)
 static void vcpu_insn_exec(unsigned int vcpu_index, void *userdata)
 {
     struct call_stat *st;
-    uint64_t number, lr, pc;
+    uint64_t number, lr, pc, x17 = 0;
     unsigned int class;
     uint64_t args[MAX_ARGS];
     int i, nargs = opt_args;
@@ -248,6 +254,11 @@ static void vcpu_insn_exec(unsigned int vcpu_index, void *userdata)
     pc = (uintptr_t)userdata;
     class = class_of_x16(number);
     number = (uint32_t)number;  /* the kernel keys on the low 32 as well */
+    /* Platform traps: x16 says "platform", x17 says which one. Read it for
+     * that class only - it is the census's one per-class special case. */
+    if (class == CLASS_PLATFORM) {
+        x17 = read_reg(reg_x17);
+    }
     for (i = 0; i < nargs; i++) {
         args[i] = reg_args[i] ? read_reg(reg_args[i]) : 0;
     }
@@ -256,6 +267,19 @@ static void vcpu_insn_exec(unsigned int vcpu_index, void *userdata)
 
     g_mutex_lock(&st->lock);
     st->count++;
+    if (class == CLASS_PLATFORM) {
+        /* One number (0x80000000) cannot be the census of a whole class:
+         * the platform call is chosen by x17. Count the selectors. */
+        gpointer packed;
+        if (!st->selectors) {
+            st->selectors = g_hash_table_new(g_direct_hash, g_direct_equal);
+        }
+        packed = g_hash_table_lookup(st->selectors,
+                                     GSIZE_TO_POINTER((gsize)x17));
+        g_hash_table_insert(st->selectors, GSIZE_TO_POINTER((gsize)x17),
+                            GSIZE_TO_POINTER(GPOINTER_TO_SIZE(packed)
+                                             + 1));
+    }
     if (st->caller_count < MAX_CALLERS) {
         /* linear probe: new site or existing hit */
         int j;
@@ -307,6 +331,8 @@ static void vcpu_init(unsigned int vcpu_index, void *userdata)
         d = &g_array_index(regs, qemu_plugin_reg_descriptor, i);
         if (!strcmp(d->name, "x16")) {
             reg_x16 = d->handle;
+        } else if (!strcmp(d->name, "x17")) {
+            reg_x17 = d->handle;
         } else if (!strcmp(d->name, "x30")) {
             reg_lr = d->handle;
         } else {
@@ -333,21 +359,14 @@ static void vcpu_tb_trans(struct qemu_plugin_tb *tb, void *userdata)
     for (i = 0; i < n; i++) {
         struct qemu_plugin_insn *insn = qemu_plugin_tb_get_insn(tb, i);
         uint32_t insn_word;
-        unsigned int class;
 
         if (qemu_plugin_insn_data(insn, &insn_word, sizeof(insn_word)) !=
             sizeof(insn_word)) {
             continue;
         }
 
-        switch (insn_word) {
-        case SVC_UNIX:
-            class = CLASS_UNIX;
-            break;
-        case SVC_MACH:
-            class = CLASS_MACH;
-            break;
-        default:
+        /* Matching is by encoding; class is x16's, decided at execution. */
+        if (insn_word != SVC_UNIX && insn_word != SVC_MACH) {
             continue;
         }
 
@@ -359,6 +378,17 @@ static void vcpu_tb_trans(struct qemu_plugin_tb *tb, void *userdata)
 
 /* ------------------------------------------------------------------ */
 /* Report                                                             */
+
+/* descending by count, which the packed value keeps in its high half */
+static gint sort_by_packed_count(gconstpointer a, gconstpointer b)
+{
+    gsize pa = GPOINTER_TO_SIZE(*((gpointer *)a));
+    gsize pb = GPOINTER_TO_SIZE(*((gpointer *)b));
+    if (pa == pb) {
+        return 0;
+    }
+    return pa > pb ? -1 : 1;
+}
 
 static gint sort_by_count(gconstpointer a, gconstpointer b)
 {
@@ -466,6 +496,36 @@ static void emit_report(void)
             }
             g_string_append_c(s, '\n');
         }
+        if (st->selectors && g_hash_table_size(st->selectors)) {
+            /* one packed (count<<32 | selector) per x17 seen; selectors
+             * fit in 32 bits (they are commpage offsets), and so do the
+             * counts a single run can produce */
+            GPtrArray *sels = g_ptr_array_new();
+            GHashTableIter sit;
+            gpointer sk, sv;
+            size_t si, shown;
+            g_hash_table_iter_init(&sit, st->selectors);
+            while (g_hash_table_iter_next(&sit, &sk, &sv)) {
+                gsize sel = GPOINTER_TO_SIZE(sk);
+                gsize cnt = GPOINTER_TO_SIZE(sv);
+                g_ptr_array_add(sels,
+                                GSIZE_TO_POINTER((cnt << 32) | (sel & 0xffffffffu)));
+            }
+            g_ptr_array_sort(sels, sort_by_packed_count);
+            g_string_append(s, "        x17 selectors:");
+            shown = sels->len < 32 ? sels->len : 32;
+            for (si = 0; si < shown; si++) {
+                gsize p = GPOINTER_TO_SIZE(g_ptr_array_index(sels, si));
+                g_string_append_printf(s, " 0x%x=%lu", (unsigned)(p & 0xffffffffu),
+                                       (gulong)(p >> 32));
+            }
+            if (sels->len > shown) {
+                g_string_append_printf(s, " (+%lu more)",
+                                       (gulong)(sels->len - shown));
+            }
+            g_string_append_c(s, '\n');
+            g_ptr_array_free(sels, true);
+        }
     }
     append_to_out(s);
     g_string_free(s, true);
@@ -485,6 +545,9 @@ static void free_stat(gpointer data)
     struct call_stat *st = data;
     if (st->args) {
         g_array_free(st->args, true);
+    }
+    if (st->selectors) {
+        g_hash_table_destroy(st->selectors);
     }
     g_mutex_clear(&st->lock);
     g_free(st);
