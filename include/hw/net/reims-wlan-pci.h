@@ -16,7 +16,9 @@
 #define HW_NET_REIMS_WLAN_PCI_H
 
 #include "hw/pci/pci_device.h"
+#include "hw/net/reims-wlan-ap.h"
 #include "qemu/timer.h"
+#include "net/net.h"
 #include "net/reims-wlan-wire.h"
 
 #define TYPE_REIMS_WLAN_PCI "reims-wlan-pci"
@@ -151,6 +153,12 @@ struct ReimsWlanPCIState {
     uint32_t stat_rx;
     uint32_t stat_tx;
     uint32_t stat_drop;
+
+    /* The synthetic AP: the BSS the guest joins, its netdev uplink, and
+     * the beacon that keeps the join believable. */
+    ReimsWlanAP ap;
+    NICConf conf;
+    NICState *nic;
 
     /* Bounce buffers: frames never larger than REIMS_WLAN_MAX_FRAME cross
      * either boundary, and one receive holds a whole batch. */
