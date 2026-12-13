@@ -46,6 +46,7 @@
 
 #include "target_arch_cpu.h"
 #include "macho.h"
+#include "stack.h"
 
 /*
  * TODO: Remove these and rely only on qemu_real_host_page_size(). They are
@@ -421,6 +422,20 @@ int main(int argc, char **argv)
     {
         DarwinImage im = { };
         const char *why = NULL;
+        char **guest_argv;
+        uint64_t guest_sp = 0;
+        int guest_applec = 0;
+        int guest_argc = argc - argi;
+
+        /* The guest's argv: the program as it was named, then whatever came
+         * after it. argv[0] is the path the guest asked for, not the host file
+         * that was opened for it, which is what executable_path= reports. */
+        guest_argv = g_new(char *, guest_argc + 1);
+        guest_argv[0] = (char *)filename;
+        memcpy(guest_argv + 1, argv + argi + 1,
+               (guest_argc - 1) * sizeof(char *));
+        guest_argv[guest_argc] = NULL;
+
         if (darwin_image_read(&im, filename, &why) != 0) {
             error_report("cannot load %s: %s", filename,
                          why ? why : "no reason given");
@@ -438,16 +453,37 @@ int main(int argc, char **argv)
             darwin_image_trace(&im);
         }
 
+        if (darwin_stack_build(&im, guest_argv, target_environ, filename,
+                               &guest_sp, &guest_applec, &why) != 0) {
+            error_report("cannot build the stack for %s: %s", filename,
+                         why ? why : "no reason given");
+            exit(1);
+        }
+        if (darwin_stack_check(guest_sp,
+                               darwin_image_has_dylinker(&im) ? im.mh_addr : 0,
+                               guest_argv, target_environ, filename,
+                               guest_applec, &why) != 0) {
+            error_report("the stack written for %s does not read back: %s",
+                         filename, why ? why : "no reason given");
+            exit(1);
+        }
+        if (loader_trace) {
+            darwin_stack_trace(guest_sp, darwin_image_has_dylinker(&im),
+                               filename);
+        }
+        g_free(guest_argv);
+
         error_report("darwin-user: %s is mapped at slide 0x%" PRIx64
-                     " with entry 0x%" PRIx64 " (%s), and is not started: "
-                     "the initial stack, the commpage and the svc #0x80 "
-                     "dispatch are not written yet",
+                     " with entry 0x%" PRIx64 " (%s) and a stack at 0x%"
+                     PRIx64 ", and is not started: the commpage and the "
+                     "svc #0x80 dispatch are not written yet",
                      filename, im.slide, im.entry_point,
-                     im.have_thread ? "LC_UNIXTHREAD" : "LC_MAIN");
+                     im.have_thread ? "LC_UNIXTHREAD" : "LC_MAIN", guest_sp);
         fprintf(stderr,
                 "darwin-user: TCG and a %s CPU with %d byte guest pages are up,\n"
-                "darwin-user: and Apple's image loaded into them. Run with -d str\n"
-                "darwin-user: to see what was mapped, and see\n"
+                "darwin-user: Apple's image is loaded into them, and so is the\n"
+                "darwin-user: stack it will be entered with. Run -loader-trace\n"
+                "darwin-user: to see both, and see\n"
                 "darwin-user: docs/research/DARWIN-USER.md, Phase 1b, for what is next.\n",
                 cpu_model, (int)DARWIN_TARGET_PAGE_SIZE);
     }

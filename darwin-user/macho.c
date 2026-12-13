@@ -615,6 +615,7 @@ int darwin_image_map(DarwinImage *im, uint64_t slide, const char **why)
         return -1;
     }
     im->slide = slide;
+    im->mh_addr = im->min_vmaddr + slide;
     for (i = 0; i < im->nsegs; i++) {
         if (im->seg[i].hole) {
             im->seg[i].mapped = true;

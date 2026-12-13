@@ -22,6 +22,7 @@ darwin_user_ss.add(files(
   'main.c',
   'macho.c',
   'mmap.c',
+  'stack.c',
   'signal.c',
 ))
 

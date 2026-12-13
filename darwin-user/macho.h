@@ -241,6 +241,7 @@ typedef struct DarwinImage {
 
     /* Set by the mapping step. */
     uint64_t slide;
+    uint64_t mh_addr;               /* where the mach_header ended up */
     uint64_t entry_point;
     bool     mapped;
 } DarwinImage;
@@ -258,6 +259,14 @@ int darwin_image_read(DarwinImage *im, const char *path, const char **why);
  * rest of a segment's vmsize is zero filled, as XNU's pager would.
  */
 int darwin_image_map(DarwinImage *im, uint64_t slide, const char **why);
+
+/* Whether something is above this image at run time. Recorded by
+ * LC_LOAD_DYLINKER, and it is the condition kern_exec.c uses for writing the
+ * mach_header pointer onto the stack. */
+static inline bool darwin_image_has_dylinker(const DarwinImage *im)
+{
+    return im->dylinker[0] != '\0';
+}
 
 /* Report what was read and, if it was mapped, where it landed. */
 void darwin_image_trace(const DarwinImage *im);
