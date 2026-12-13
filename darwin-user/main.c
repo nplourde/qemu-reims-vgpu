@@ -505,21 +505,90 @@ int main(int argc, char **argv)
         }
         g_free(guest_argv);
 
-        error_report("darwin-user: %s is mapped at slide 0x%" PRIx64
-                     " with entry 0x%" PRIx64 " (%s), a stack at 0x%"
-                     PRIx64 " and a commpage at 0x%" PRIx64
-                     ", and is not started: the svc #0x80 dispatch is not "
-                     "written yet",
-                     filename, im.slide, im.entry_point,
-                     im.have_thread ? "LC_UNIXTHREAD" : "LC_MAIN", guest_sp,
-                     (uint64_t)DARWIN_CP_DATA_ADDRESS);
-        fprintf(stderr,
-                "darwin-user: TCG and a %s CPU with %d byte guest pages are up,\n"
-                "darwin-user: Apple's image is loaded into them, with its stack\n"
-                "darwin-user: and the commpage it reads instead of trapping.\n"
-                "darwin-user: Run -loader-trace to see all three, and see\n"
-                "darwin-user: docs/research/DARWIN-USER.md, Phase 1b, for what is next.\n",
-                cpu_model, (int)DARWIN_TARGET_PAGE_SIZE);
+        /*
+         * The phase line. A program that names a dylinker is asking for
+         * dyld: LC_MAIN is dyld's private contract with the compiler, the
+         * shared cache has to be mapped, and the thread is dyld's to start.
+         * None of that is here yet - that is phase 2, and the refusal says
+         * so with the dylinker's recorded path in it. What is here is the
+         * other branch: a program whose entry is an address, LC_UNIXTHREAD,
+         * needs nothing but what this process has already built - image,
+         * stack, commpage - and runs.
+         */
+        if (darwin_image_has_dylinker(&im)) {
+            error_report("darwin-user: %s is mapped at slide 0x%" PRIx64
+                         " with entry 0x%" PRIx64 " (%s), a stack at 0x%"
+                         PRIx64 " and a commpage at 0x%" PRIx64
+                         ", and is not started: it asks for its dylinker "
+                         "(%s), and running dyld and the shared cache is "
+                         "phase 2",
+                         filename, im.slide, im.entry_point,
+                         im.have_thread ? "LC_UNIXTHREAD" : "LC_MAIN",
+                         guest_sp, (uint64_t)DARWIN_CP_DATA_ADDRESS,
+                         im.dylinker);
+            exit(1);
+        }
+        if (!im.have_thread) {
+            error_report("darwin-user: %s has LC_MAIN and no dylinker; "
+                         "LC_MAIN is an address only dyld computes, and "
+                         "nothing here is dyld", filename);
+            exit(1);
+        }
+
+        {
+            struct target_pt_regs regs = { 0 };
+            TaskState *ts = g_new0(TaskState, 1);
+            struct image_info *info = g_new0(struct image_info, 1);
+            struct task_bprm *bprm = g_new0(struct task_bprm, 1);
+
+            /*
+             * The register set at first instruction: pc from LC_UNIXTHREAD
+             * plus the slide, sp from the stack just built, everything else
+             * zero. XNU zeroes the rest too - what a guest may find in
+             * x0..x28 at entry is "undefined", and dyld's _start reads the
+             * stack for argc rather than a register - so zeroes are the
+             * defined part of the behaviour, not a shortcut past it.
+             */
+            regs.pc = im.entry_point;
+            regs.sp = guest_sp;
+
+            ts->ts_tid = qemu_get_thread_id();
+            info->load_bias = im.slide;
+            info->entry = im.entry_point;
+            info->start_stack = guest_sp;
+            /* First address past everything mapped: what the brk grows
+             * above, and what the shared cache will be placed against. */
+            info->brk = target_mmap_end();
+            info->is_pie = im.is_pie;
+            /* The gdbstub's qOffsets packet: for a slid Mach-O both halves
+             * of Text=/Data= are the slide. */
+            info->code_offset = info->data_offset = im.slide;
+            bprm->filename = filename;
+            ts->info = info;
+            ts->bprm = bprm;
+            cpu->opaque = ts;
+
+            /*
+             * The TCG prologue is generated now, not at -accel init, because
+             * it bakes in where guest memory lives and that only became
+             * fixed when the last image was mapped - linux-user and bsd-user
+             * both do it at exactly this point, for exactly this reason.
+             * Without it the first translated block is entered at address
+             * zero (measured: a host SIGSEGV at 0x0 inside cpu_tb_exec).
+             */
+            tcg_prologue_init();
+
+            signal_init();
+
+            if (loader_trace) {
+                error_report("starting %s at pc 0x%" PRIx64 " sp 0x%" PRIx64,
+                             filename, (uint64_t)regs.pc,
+                             (uint64_t)regs.sp);
+            }
+
+            target_cpu_init(env, &regs);
+            cpu_loop(env);
+        }
     }
 
     for (wrk = target_environ; *wrk; wrk++) {

@@ -56,9 +56,17 @@ static inline void target_cpu_init(CPUArchState *env,
         exit(1);
     }
 
-    for (i = 0; i < 31; i++) {
+    for (i = 0; i < 29; i++) {
         env->xregs[i] = regs->regs[i];
     }
+    /*
+     * x29 and x30 are not in struct target_pt_regs, and that is by design:
+     * LC_UNIXTHREAD carries them as separate fields (arm_thread_state64_t
+     * is x[29], fp, lr, sp, pc, cpsr), and a process begins with both
+     * zero - the first frame has no caller to name.
+     */
+    env->xregs[29] = 0;
+    env->xregs[30] = 0;
     env->xregs[31] = regs->sp;
     env->pc = regs->pc;
 
