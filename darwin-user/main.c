@@ -47,6 +47,7 @@
 #include "target_arch_cpu.h"
 #include "macho.h"
 #include "stack.h"
+#include "commpage.h"
 
 /*
  * TODO: Remove these and rely only on qemu_real_host_page_size(). They are
@@ -91,6 +92,20 @@ static bool loader_trace;
  * faulting, which is the one thing a loader must not quietly trade away.
  */
 #define MAIN_IMAGE_BASE 0x100000000ULL
+
+/*
+ * The machine the guest is told it has, published through the commpage (and,
+ * when the trap dispatch answers sysctl, through hw.ncpu/hw.memsize -- both
+ * must read these numbers, not the host's).
+ *
+ * One CPU because TCG user mode runs this guest on one host thread; the
+ * commpage's kUP bit tracks that, and the thread phase has to revisit both.
+ * Eight GiB because that is the default RAM of the full-system profile
+ * (docs/LAUNCHER.md: DEFAULT_RAM), so a script that asks either guest how big
+ * its machine is gets the same answer.
+ */
+#define DARWIN_GUEST_NCPUS   1
+#define DARWIN_GUEST_MEMSIZE (8 * GiB)
 
 static uint64_t main_image_slide(const DarwinImage *im)
 {
@@ -421,6 +436,7 @@ int main(int argc, char **argv)
      */
     {
         DarwinImage im = { };
+        DarwinCommpage cp = { };
         const char *why = NULL;
         char **guest_argv;
         uint64_t guest_sp = 0;
@@ -453,6 +469,22 @@ int main(int argc, char **argv)
             darwin_image_trace(&im);
         }
 
+        /* XNU maps the commpage when the task is created, before any image
+         * byte is faulted. Ordering against the stack below is not load-
+         * bearing - the regions are disjoint - but "before the first guest
+         * instruction" is: dyld's _mach_init reads the read-only page, and
+         * mach_absolute_time reads the mode byte that selects which counter
+         * register to execute. */
+        if (darwin_commpage_init(ARM_CPU(cpu), DARWIN_GUEST_NCPUS,
+                                 DARWIN_GUEST_MEMSIZE, &cp, &why) != 0) {
+            error_report("cannot write the commpage for %s: %s", filename,
+                         why ? why : "no reason given");
+            exit(1);
+        }
+        if (loader_trace) {
+            darwin_commpage_trace(&cp);
+        }
+
         if (darwin_stack_build(&im, guest_argv, target_environ, filename,
                                &guest_sp, &guest_applec, &why) != 0) {
             error_report("cannot build the stack for %s: %s", filename,
@@ -474,16 +506,18 @@ int main(int argc, char **argv)
         g_free(guest_argv);
 
         error_report("darwin-user: %s is mapped at slide 0x%" PRIx64
-                     " with entry 0x%" PRIx64 " (%s) and a stack at 0x%"
-                     PRIx64 ", and is not started: the commpage and the "
-                     "svc #0x80 dispatch are not written yet",
+                     " with entry 0x%" PRIx64 " (%s), a stack at 0x%"
+                     PRIx64 " and a commpage at 0x%" PRIx64
+                     ", and is not started: the svc #0x80 dispatch is not "
+                     "written yet",
                      filename, im.slide, im.entry_point,
-                     im.have_thread ? "LC_UNIXTHREAD" : "LC_MAIN", guest_sp);
+                     im.have_thread ? "LC_UNIXTHREAD" : "LC_MAIN", guest_sp,
+                     (uint64_t)DARWIN_CP_DATA_ADDRESS);
         fprintf(stderr,
                 "darwin-user: TCG and a %s CPU with %d byte guest pages are up,\n"
-                "darwin-user: Apple's image is loaded into them, and so is the\n"
-                "darwin-user: stack it will be entered with. Run -loader-trace\n"
-                "darwin-user: to see both, and see\n"
+                "darwin-user: Apple's image is loaded into them, with its stack\n"
+                "darwin-user: and the commpage it reads instead of trapping.\n"
+                "darwin-user: Run -loader-trace to see all three, and see\n"
                 "darwin-user: docs/research/DARWIN-USER.md, Phase 1b, for what is next.\n",
                 cpu_model, (int)DARWIN_TARGET_PAGE_SIZE);
     }

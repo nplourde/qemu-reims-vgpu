@@ -15,14 +15,16 @@ darwin_user_ss = ss.source_set()
 common_user_inc += include_directories('include')
 
 # macho.c is the Mach-O loader: the slice, the load commands, the segments, the
-# slide, the entry point.  The initial stack, the commpage and the svc #0x80
-# dispatch are the next files; until they exist this target maps a program and
-# then says what it still cannot do.
+# slide, the entry point; stack.c writes the argument block XNU enters a
+# process with; commpage.c writes the page that process reads instead of
+# trapping.  The svc #0x80 dispatch is the next file; until it exists this
+# target maps a program and then says what it still cannot do.
 darwin_user_ss.add(files(
   'main.c',
   'macho.c',
   'mmap.c',
   'stack.c',
+  'commpage.c',
   'signal.c',
 ))
 
