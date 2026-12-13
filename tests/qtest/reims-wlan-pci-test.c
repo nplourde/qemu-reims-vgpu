@@ -12,6 +12,8 @@
 
 #include "qemu/osdep.h"
 #include <poll.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include "qemu/module.h"
@@ -321,10 +323,278 @@ static void test_control(void)
     unlink(path);
 }
 
+/* ------------------------------------------------------------------ *
+ * The synthetic AP: association over the airwaves, Ethernet over a
+ * multicast netdev. The group and port must agree with the -netdev line.
+ */
+/* Point-to-point UDP with the netdev: QEMU receives on AP_QEMU_LOCAL and
+ * sends to AP_TEST_LISTEN; the test binds the latter and sends to the
+ * former. */
+#define AP_QEMU_LOCAL  31234
+#define AP_TEST_LISTEN 31235
+#define AP_MAC_LO 0x00adde02u           /* the guest wears 02:de:ad:00:00:01 */
+#define AP_MAC_HI 0x00000001u
+
+static const uint8_t ap_sta[6]   = { 0x02, 0xde, 0xad, 0x00, 0x01, 0x00 };
+static const uint8_t ap_bssid[6] = { 0x00, 0xde, 0xad, 0x00, 0x01, 0x00 };
+static const uint8_t ap_peer[6]  = { 0x08, 0x00, 0x2b, 0x00, 0x00, 0x07 };
+
+static int netdev_open(void)
+{
+    struct sockaddr_in a = {
+        .sin_family = AF_INET,
+.sin_port = htons(AP_TEST_LISTEN),
+        .sin_addr.s_addr = inet_addr("127.0.0.1"),
+    };
+    int fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+
+    g_assert(fd >= 0);
+    g_assert(bind(fd, (struct sockaddr *)&a, sizeof a) == 0);
+    return fd;
+}
+
+static void netdev_send(int fd, const uint8_t *buf, size_t len)
+{
+    struct sockaddr_in a = {
+        .sin_family = AF_INET,
+.sin_port = htons(AP_QEMU_LOCAL),
+        .sin_addr.s_addr = inet_addr("127.0.0.1"),
+    };
+
+    g_assert(sendto(fd, buf, len, 0, (struct sockaddr *)&a, sizeof a) ==
+             (ssize_t)len);
+}
+
+/* Receives a datagram the AP bridged. */
+static ssize_t netdev_recv_frame(int fd, uint8_t *buf, size_t cap, size_t want)
+{
+    struct pollfd pfd = { .fd = fd, .events = POLLIN };
+    ssize_t n;
+
+    for (;;) {
+        g_assert(poll(&pfd, 1, 5000) == 1);
+        n = recv(fd, buf, cap, 0);
+        g_assert(n > 0);
+        if ((size_t)n == want) {
+            return n;
+        }
+    }
+}
+
+/* An 802.11 header as the guest would put it on the wire. */
+static size_t mk_hdr(uint8_t *f, uint8_t fc0, uint8_t fc1, const uint8_t *a1,
+                     const uint8_t *a2, const uint8_t *a3)
+{
+    f[0] = fc0;
+    f[1] = fc1;
+    f[2] = f[3] = 0;
+    memcpy(f + 4, a1, 6);
+    memcpy(f + 10, a2, 6);
+    memcpy(f + 16, a3, 6);
+    f[22] = f[23] = 0;
+    return 24;
+}
+
+static size_t mk_ssid(uint8_t *f, size_t n)
+{
+    f[n] = 0;
+    f[n + 1] = 5;
+    memcpy(f + n + 2, "reims", 5);
+    return n + 7;
+}
+
+static unsigned tx_next;
+
+/* Puts a frame on the TX ring and kicks; the drain is synchronous. */
+static void tx_frame(QTestState *q, const uint8_t *frame, size_t len)
+{
+    unsigned slot = tx_next % RING_COUNT;
+
+    qtest_memwrite(q, TX_BUFFER + slot * 256, frame, len);
+    set_desc(q, TX_RING, slot, len, TX_BUFFER + slot * 256);
+    tx_next++;
+    reg_writel(q, REIMS_WLAN_REG_TX_PRODUCER, tx_next);
+    reg_writel(q, REIMS_WLAN_REG_TX_KICK, 1);
+}
+
+/* Waits for one delivered frame whose first byte is want_fc0, discarding
+ * the others - beacons arrive on the AP's own schedule. */
+static size_t rx_take(QTestState *q, uint8_t want_fc0, uint8_t *raw)
+{
+    uint32_t cons = reg_readl(q, REIMS_WLAN_REG_RX_CONSUMER);
+    uint8_t desc[16];
+    int i;
+
+    for (i = 0; i < 250; i++) {
+        uint32_t prod = reg_readl(q, REIMS_WLAN_REG_RX_PRODUCER);
+
+        while (prod != cons) {
+            uint32_t len;
+
+            qtest_memread(q, RX_RING + (uint64_t)(cons % RING_COUNT) * 16,
+                          desc, 16);
+            len = le32_to_cpu(*(uint32_t *)desc);
+            qtest_memread(q, RX_BUFFERS + (uint64_t)(cons % RING_COUNT) * 256,
+                          raw, len);
+            cons++;
+            reg_writel(q, REIMS_WLAN_REG_RX_CONSUMER, cons);
+            if (raw[0] == want_fc0) {
+                return len;
+            }
+        }
+        usleep(20000);
+    }
+    g_assert_not_reached();
+}
+
+/* The body of an Ethernet frame worth bridging: DA, SA, IPv4-ish. */
+static size_t mk_eth(uint8_t *e, const uint8_t *da, const uint8_t *sa)
+{
+    memcpy(e, da, 6);
+    memcpy(e + 6, sa, 6);
+    e[12] = 0x08;
+    e[13] = 0x00;
+    memset(e + 14, 0x5a, 30);
+    return 44;
+}
+
+static void test_ap(void)
+{
+    char path[] = "/tmp/reims-wlan-XXXXXX";
+    uint8_t frame[256], raw[256], eth[72];
+    QTestState *q;
+    int fd, listener, devfn, i;
+    size_t n;
+
+    /* The radio socket stays a listener nobody hands a hello to: the AP
+     * does not need the radio, and a guest with no helper still gets its
+     * access point. */
+    fd = mkstemp(path);
+    close(fd);
+    unlink(path);
+    listener = helper_bind(path);
+
+    q = qtest_initf("-machine q35 "
+                    "-netdev dgram,id=apn,local.type=inet,local.host=127.0.0.1,"
+                    "local.port=%d,remote.type=inet,remote.host=127.0.0.1,"
+                    "remote.port=%d "
+                    "-device reims-wlan-pci,radio=%s,netdev=apn",
+                    AP_QEMU_LOCAL, AP_TEST_LISTEN, path);
+
+    devfn = find_device(q);
+    cfg_writel(q, devfn, 0x10, (uint32_t)BAR_BASE);
+    cfg_writel(q, devfn, 0x04, cfg_readl(q, devfn, 0x04) | 0x6);
+
+    reg_writeq(q, REIMS_WLAN_REG_RX_BASE, RX_RING);
+    reg_writel(q, REIMS_WLAN_REG_RX_COUNT, RING_COUNT);
+    reg_writeq(q, REIMS_WLAN_REG_TX_BASE, TX_RING);
+    reg_writel(q, REIMS_WLAN_REG_TX_COUNT, RING_COUNT);
+    for (i = 0; i < RING_COUNT; i++) {
+        set_desc(q, RX_RING, i, 200, RX_BUFFERS + i * 256);
+    }
+    reg_writel(q, REIMS_WLAN_REG_CHANNEL_REQ, 149);
+    reg_writel(q, REIMS_WLAN_REG_MAC_LO, AP_MAC_LO);
+    reg_writel(q, REIMS_WLAN_REG_MAC_HI, AP_MAC_HI);
+    reg_writel(q, REIMS_WLAN_REG_MAC_KICK, 1);
+    reg_writel(q, REIMS_WLAN_REG_CONTROL, REIMS_WLAN_CTRL_ENABLE);
+
+    fd = netdev_open();
+
+    /* The beacon comes unasked: the BSS exists on channel 149, open, and
+     * it names itself. */
+    n = rx_take(q, 0x80, raw);
+    g_assert_cmpuint(raw[4], ==, 0xff);           /* to the broadcast ... */
+    g_assert_cmpmem(raw + 10, 6, ap_bssid, 6);    /* ... from the BSSID */
+    {
+        size_t off = 24 + 12;                     /* past the fixed part */
+        bool ssid = false, chan = false;
+
+        while (off + 2 <= n) {
+            if (raw[off] == 0 && raw[off + 1] == 5 &&
+                memcmp(raw + off + 2, "reims", 5) == 0) {
+                ssid = true;
+            }
+            if (raw[off] == 3 && raw[off + 1] == 1 && raw[off + 2] == 149) {
+                chan = true;
+            }
+            off += 2 + raw[off + 1];
+        }
+        g_assert(ssid);                           /* it names itself */
+        g_assert(chan);                           /* on channel 149 */
+    }
+
+    /* Probe, authenticate, associate: three answers, in order. */
+    static const uint8_t bcast[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+    n = mk_hdr(frame, 0x40, 0, bcast, ap_sta, bcast);
+    memset(frame + n, 0, 10);
+    n = mk_ssid(frame, n + 10);
+    tx_frame(q, frame, n);
+    n = rx_take(q, 0x50, raw);                    /* probe response */
+    g_assert_cmpmem(raw + 4, 6, ap_sta, 6);
+    g_assert_cmpmem(raw + 10, 6, ap_bssid, 6);
+    g_assert(memmem(raw, n, "reims", 5) != NULL);
+
+    n = mk_hdr(frame, 0xb0, 0, ap_bssid, ap_sta, ap_bssid);
+    memset(frame + n, 0, 6);
+    frame[n + 2] = 1;                             /* open, transaction 1 */
+    tx_frame(q, frame, n + 6);
+    n = rx_take(q, 0xb0, raw);                    /* authentication */
+    g_assert_cmpuint(raw[24 + 2], ==, 2);         /* transaction 2 */
+    g_assert_cmpuint(raw[24 + 4], ==, 0);         /* accepted */
+
+    n = mk_hdr(frame, 0x00, 0, ap_bssid, ap_sta, ap_bssid);
+    memset(frame + n, 0, 4);
+    n = mk_ssid(frame, n + 4);
+    tx_frame(q, frame, n);
+    n = rx_take(q, 0x10, raw);                    /* association response */
+    g_assert_cmpuint(raw[24 + 2], ==, 0);         /* status: success */
+    g_assert_cmpuint(raw[24 + 5], ==, 0x80);      /* AID 1, associated */
+
+    /* Bridged out: a ToDS frame with an RFC 1042 body becomes the very
+     * Ethernet frame on the netdev. */
+    n = mk_eth(eth, ap_peer, ap_sta);
+    n = mk_hdr(frame, 0x08, 0x01, ap_bssid, ap_sta, ap_peer);
+    memcpy(frame + n, "\xaa\xaa\x03\x00\x00\x00\x08\x00", 8);
+    memcpy(frame + n + 8, eth + 14, 30);
+    tx_frame(q, frame, n + 38);
+    netdev_recv_frame(fd, raw, sizeof raw, 44);
+    g_assert_cmpmem(raw, 44, eth, 44);
+
+    /* Bridged in: Ethernet on the netdev becomes a FromDS frame to the
+     * one station. (The test's own send also loops back on the group; the
+     * AP's answer is what the ring sees.) */
+    n = mk_eth(eth, ap_sta, ap_peer);
+    netdev_send(fd, eth, 44);
+    n = rx_take(q, 0x08, raw);
+    g_assert_cmpuint((raw[1] & 0x03), ==, 0x02);  /* FromDS */
+    g_assert_cmpmem(raw + 4, 6, ap_sta, 6);
+    g_assert_cmpmem(raw + 10, 6, ap_bssid, 6);
+    g_assert_cmpmem(raw + 16, 6, ap_peer, 6);     /* addr3: the source */
+    g_assert_cmpmem(raw + 24, 6, "\xaa\xaa\x03\x00\x00\x00", 6);
+    g_assert_cmpuint(raw[30], ==, 0x08);
+    g_assert_cmpuint(raw[31], ==, 0x00);
+    g_assert_cmpmem(raw + 32, 30, eth + 14, 30);
+
+    /* Deauth: the AP forgets, and the frames it has taken are its own. */
+    n = mk_hdr(frame, 0xc0, 0, ap_bssid, ap_sta, ap_bssid);
+    frame[n] = 1;
+    frame[n + 1] = 0;
+    tx_frame(q, frame, n + 2);
+    g_assert_cmpuint(reg_readl(q, REIMS_WLAN_REG_STAT_TX), ==, 5);
+
+    qtest_quit(q);
+    close(fd);
+    close(listener);
+    close(radio_fd);
+    radio_fd = -1;
+    unlink(path);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
     qtest_add_func("/reims-wlan-pci/radio", test_radio);
     qtest_add_func("/reims-wlan-pci/control", test_control);
+    qtest_add_func("/reims-wlan-pci/ap", test_ap);
     return g_test_run();
 }

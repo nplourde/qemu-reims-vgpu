@@ -119,6 +119,13 @@ static void reims_wlan_pci_radio_down(ReimsWlanPCIState *s)
 
 static void reims_wlan_pci_rx_frame(ReimsWlanPCIState *s,
                                     const uint8_t *frame, size_t len);
+
+/* The AP's way into the guest's RX ring. */
+void reims_wlan_ap_deliver(ReimsWlanPCIState *s,
+                           const uint8_t *frame, size_t len)
+{
+    reims_wlan_pci_rx_frame(s, frame, len);
+}
 static void reims_wlan_pci_tx_drain(ReimsWlanPCIState *s);
 
 /* One received wire message. */
@@ -317,14 +324,19 @@ static void reims_wlan_pci_rx_frame(ReimsWlanPCIState *s,
  * TX: the guest's ring to the radio
  * ------------------------------------------------------------------ */
 
-/* Where the guest's frames go. The synthetic AP, when it lands, takes what
- * belongs to its BSS and passes the rest to the radio; until then it is all
- * radio, which is what the guest needs for AWDL bring-up anyway. */
+/* Where the guest's frames go: the synthetic AP takes what belongs to its
+ * BSS and the radio sees the rest - AWDL above all, which is the reason
+ * the card exists. */
 static void reims_wlan_pci_ap_input(ReimsWlanPCIState *s,
                                     const uint8_t *frame, size_t len)
 {
     uint8_t msg[3 + 2 + REIMS_WLAN_MAX_FRAME];
     ReimsWlanBatch batch;
+
+    if (reims_wlan_ap_input(s, frame, len)) {
+        s->stat_tx++;
+        return;
+    }
 
     /* One frame per message; the batch format lets a future device coalesce
      * a TX storm, which the helper already decodes. */
@@ -543,12 +555,17 @@ static void reims_wlan_pci_realize(PCIDevice *pdev, Error **errp)
          * usually already there. */
         timer_mod(s->reconnect, qemu_clock_get_ms(QEMU_CLOCK_REALTIME));
     }
+
+    reims_wlan_ap_net_init(s);
+    reims_wlan_ap_start(s);
 }
 
 static void reims_wlan_pci_exit(PCIDevice *pdev)
 {
     ReimsWlanPCIState *s = REIMS_WLAN_PCI(pdev);
 
+    reims_wlan_ap_stop(s);
+    reims_wlan_ap_net_exit(s);
     timer_del(s->reconnect);
     timer_free(s->reconnect);
     if (s->radio_fd >= 0) {
@@ -573,6 +590,7 @@ static void reims_wlan_pci_reset(Object *obj, ResetType type)
     s->control = 0;
     s->channel = 0;
     s->stat_rx = s->stat_tx = s->stat_drop = 0;
+    reims_wlan_ap_reset(s);
 }
 
 /* post_load: a restored process has no socket; the timer dials again. */
@@ -626,6 +644,9 @@ static const Property reims_wlan_pci_properties[] = {
     /* The reims-wifi-radio helper's SEQPACKET socket. Without it the card
      * is a card with no antenna: RADIO reads 0 and stays there. */
     DEFINE_PROP_STRING("radio", ReimsWlanPCIState, radio_path),
+    /* The synthetic AP's uplink. Without it the BSS exists and answers,
+     * and the bridge has nowhere to send: only AWDL works. */
+    DEFINE_NIC_PROPERTIES(ReimsWlanPCIState, conf),
 };
 
 static void reims_wlan_pci_class_init(ObjectClass *klass, const void *data)
