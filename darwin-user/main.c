@@ -18,6 +18,7 @@
 #include <sys/resource.h>
 
 #include "qemu/help-texts.h"
+#include "qemu/log.h"
 #include "qemu/units.h"
 #include "qemu/accel.h"
 #include "qemu-version.h"
@@ -44,6 +45,7 @@
 #include "exec/page-vary.h"
 
 #include "target_arch_cpu.h"
+#include "macho.h"
 
 /*
  * TODO: Remove these and rely only on qemu_real_host_page_size(). They are
@@ -68,6 +70,36 @@ bool qemu_cpu_is_self(CPUState *cpu)
 unsigned long guest_addr_max = ~0ul;
 
 static bool opt_one_insn_per_tb;
+
+/* -loader-trace: report every segment the Mach-O loader maps. */
+static bool loader_trace;
+
+/*
+ * Where the main executable goes.
+ *
+ * XNU slides a MH_PIE image, and dyld, by a random amount inside a range the
+ * vm_map chooses. A fixed base is not a shortcut here: it is what makes the
+ * gate reproducible, and nothing about running macOS depends on where its
+ * text landed. The value is the address the linker already gave these
+ * binaries, which is why the slide this returns is 0 for every executable in
+ * the seed and non-zero only for images linked at 0, dyld among them.
+ *
+ * Keeping the first mapped segment at or above the first page is not
+ * decoration either: with guest_base 0 a mapping at 0 *is* the host's null
+ * page, and then a null dereference in the guest reads a real page instead of
+ * faulting, which is the one thing a loader must not quietly trade away.
+ */
+#define MAIN_IMAGE_BASE 0x100000000ULL
+
+static uint64_t main_image_slide(const DarwinImage *im)
+{
+    uint64_t low = im->min_vmaddr & (uint64_t)TARGET_PAGE_MASK;
+
+    if (low >= MAIN_IMAGE_BASE) {
+        return 0;
+    }
+    return MAIN_IMAGE_BASE - low;
+}
 
 #ifdef CONFIG_PLUGIN
 static QemuPluginList plugins = QTAILQ_HEAD_INITIALIZER(plugins);
@@ -174,6 +206,7 @@ static void usage(void)
            "-U VAR       unset an environment variable for the guest\n"
            "-d LOGFLAGS  enable QEMU logging\n"
            "-D FILE      log to FILE\n"
+           "-loader-trace  report every segment the Mach-O loader maps\n"
            "-one-insn-per-tb  one guest instruction per translation block\n"
            "\n"
            "The program must be a Mach-O arm64/arm64e binary from the guest\n"
@@ -283,6 +316,8 @@ int main(int argc, char **argv)
                 printf("max\n");
                 exit(1);
             }
+        } else if (!strcmp(r, "loader-trace")) {
+            loader_trace = true;
         } else if (!strcmp(r, "one-insn-per-tb") || !strcmp(r, "singlestep")) {
             opt_one_insn_per_tb = true;
         } else if (!strcmp(r, "plugin")) {
@@ -378,17 +413,44 @@ int main(int argc, char **argv)
     envlist_free(envlist);
 
     /*
-     * The Mach-O loader. It is not written yet, and saying so here is the
-     * whole point of this commit: everything above -- the target, the build
-     * wiring, the CPU with pointer authentication -- is in place, and the
-     * next commit puts the image loader behind this line.
+     * The Mach-O loader: find the slice this CPU can run, read the load
+     * commands, map the segments, work out the entry point. What it does not
+     * do yet is start anything, and the message below names what is missing
+     * between here and there.
      */
-    error_report("darwin-user: cannot load %s: the Mach-O loader is not implemented yet",
-                 filename);
-    fprintf(stderr,
-            "darwin-user: TCG and a %s CPU with %d byte guest pages are up.\n"
-            "darwin-user: see docs/research/DARWIN-USER.md, Phase 1.\n",
-            cpu_model, (int)DARWIN_TARGET_PAGE_SIZE);
+    {
+        DarwinImage im = { };
+        const char *why = NULL;
+        if (darwin_image_read(&im, filename, &why) != 0) {
+            error_report("cannot load %s: %s", filename,
+                         why ? why : "no reason given");
+            exit(1);
+        }
+        if (loader_trace) {
+            darwin_image_trace(&im);
+        }
+        if (darwin_image_map(&im, main_image_slide(&im), &why) != 0) {
+            error_report("cannot map %s: %s", filename,
+                         why ? why : "no reason given");
+            exit(1);
+        }
+        if (loader_trace) {
+            darwin_image_trace(&im);
+        }
+
+        error_report("darwin-user: %s is mapped at slide 0x%" PRIx64
+                     " with entry 0x%" PRIx64 " (%s), and is not started: "
+                     "the initial stack, the commpage and the svc #0x80 "
+                     "dispatch are not written yet",
+                     filename, im.slide, im.entry_point,
+                     im.have_thread ? "LC_UNIXTHREAD" : "LC_MAIN");
+        fprintf(stderr,
+                "darwin-user: TCG and a %s CPU with %d byte guest pages are up,\n"
+                "darwin-user: and Apple's image loaded into them. Run with -d str\n"
+                "darwin-user: to see what was mapped, and see\n"
+                "darwin-user: docs/research/DARWIN-USER.md, Phase 1b, for what is next.\n",
+                cpu_model, (int)DARWIN_TARGET_PAGE_SIZE);
+    }
 
     for (wrk = target_environ; *wrk; wrk++) {
         g_free(*wrk);

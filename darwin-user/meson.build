@@ -14,11 +14,13 @@ darwin_user_ss = ss.source_set()
 # by name, and each user-mode flavour supplies its own values.
 common_user_inc += include_directories('include')
 
-# loader.c is the Mach-O reader, and it is the next file to be written: until
-# it exists this target builds, starts up, parses every option, and then says it
-# cannot run a program.
+# macho.c is the Mach-O loader: the slice, the load commands, the segments, the
+# slide, the entry point.  The initial stack, the commpage and the svc #0x80
+# dispatch are the next files; until they exist this target maps a program and
+# then says what it still cannot do.
 darwin_user_ss.add(files(
   'main.c',
+  'macho.c',
   'mmap.c',
   'signal.c',
 ))

@@ -137,6 +137,13 @@ extern const char *darwin_prefix;
 /* Signal number translation; see the tables in signal.c. */
 int host_to_target_signal(int sig);
 
+/* Re-protect a loader-mapped range; see darwin_apply_prot() in mmap.c. */
+int darwin_apply_prot(abi_ulong start, abi_ulong len, int prot);
+
+/* The end of everything mapped so far; the brk and the next image both grow
+ * above it. Defined in mmap.c. */
+abi_ulong target_mmap_end(void);
+
 void target_set_brk(abi_ulong new_brk);
 void syscall_init(void);
 void signal_init(void);
