@@ -545,3 +545,13 @@ bcm2838_genet_tx_dma_ring_active(unsigned int ring, const char *ring_state) "rin
 bcm2838_genet_tx_request(unsigned int ring_idx, uint32_t prod_idx, uint32_t cons_idx) "ring %u, PROD_INDEX %u, CONS_INDEX %u"
 bcm2838_genet_tx(unsigned int ring_idx, uint64_t desc_idx, uint32_t desc_status, uint64_t data_addr) "ring %u, descriptor %" PRIu64 ": 0x%08x, data @ 0x%08" PRIx64
 bcm2838_genet_rx_dma_ring_active(unsigned int ring, const char *ring_state) "ring %u is %s"
+
+# reims-wlan-pci.c
+reims_wlan_pci_interrupt(uint32_t bits) "interrupt 0x%" PRIx32
+reims_wlan_pci_radio_event(uint32_t up) "radio up %u"
+reims_wlan_pci_radio_message(uint32_t tag) "radio message tag 0x%" PRIx32
+reims_wlan_pci_radio_connect(const char *path, int32_t err) "radio connect %s: %d"
+reims_wlan_pci_rx_frame(uint32_t len, uint32_t producer) "rx frame %u bytes, producer %u"
+reims_wlan_pci_tx_frame(uint32_t len, uint32_t producer, uint32_t consumer) "tx frame %u bytes, producer %u consumer %u"
+reims_wlan_pci_drop(const char *why) "drop: %s"
+reims_wlan_pci_mmio_write(uint64_t addr, uint64_t val, uint32_t size) "reg 0x%" PRIx64 " = 0x%" PRIx64 " (%u)"
