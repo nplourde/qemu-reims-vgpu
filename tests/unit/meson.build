@@ -29,6 +29,8 @@ tests = {
   'test-dsound-ring': [],
   # all code tested by test-reims-pointer is inside hw/display/reims-pointer.h
   'test-reims-pointer': [],
+  # all code tested by test-reims-wlan-wire is inside net/reims-wlan-wire.h
+  'test-reims-wlan-wire': [],
   # all code tested by test-whpx-mmio is inside target/i386/whpx/whpx-mmio.h
   'test-whpx-mmio': [],
   'test-div128': [],
