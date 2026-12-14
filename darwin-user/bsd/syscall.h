@@ -14,7 +14,12 @@
  * and osfmk/arm64/sleh.c:2293 handle_svc, and FINDINGS 76 is the measurement
  * that says the svc immediate decides nothing - so this one call is the whole
  * three-way dispatch: unix, Mach, platform.
+ *
+ * It can return now: the first traps that answer and let the guest run on
+ * are the four self-port Mach traps (mach/traps.c). The classes whose every
+ * case still ends the process - unimplemented unix calls, Mach traps no local
+ * answer covers, the platform class - keep ending it, naming the number.
  */
-G_NORETURN void darwin_syscall(CPUARMState *env);
+void darwin_syscall(CPUARMState *env);
 
 #endif /* DARWIN_USER_BSD_SYSCALL_H */

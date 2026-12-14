@@ -41,9 +41,12 @@ void cpu_loop(CPUARMState *env)
             /* The one class the syndrome has to vouch for: QEMU also raises
              * EXCP_SWI for hvc and smc, and those are not how Darwin asks
              * for the kernel - XNU would take them at EL0 as they come,
-             * which is not at all. */
+             * which is not at all. An answered trap simply runs on: the pc
+             * already sits past the svc, which is what a returning kernel
+             * call is. */
             if (syn_get_ec(env->exception.syndrome) == EC_AA64_SVC) {
                 darwin_syscall(env);
+                break;
             }
             error_report("the guest executed hvc/smc at pc 0x%" PRIx64
                          "; a Darwin process at EL0 has no reason to",

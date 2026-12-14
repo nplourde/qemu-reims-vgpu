@@ -19,7 +19,9 @@ common_user_inc += include_directories('include')
 # process with; commpage.c writes the page that process reads instead of
 # trapping.  aarch64/cpu_loop.c and bsd/syscall.c take the trap that process
 # executes: the class decode is XNU's, the table is the census, and the rows
-# it does not have yet name the call they refuse.
+# it does not have yet name the call they refuse.  mach/traps.c is the part
+# of the Mach class that needs no server: the traps whose whole answer is a
+# port name.
 darwin_user_ss.add(files(
   'main.c',
   'macho.c',
@@ -28,6 +30,7 @@ darwin_user_ss.add(files(
   'commpage.c',
   'signal.c',
   'bsd/syscall.c',
+  'mach/traps.c',
 ))
 
 # The target is aarch64-only for its whole life (see Phase 1a in
