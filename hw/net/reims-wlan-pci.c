@@ -67,12 +67,8 @@ static void reims_wlan_pci_interrupt(ReimsWlanPCIState *s, uint32_t bits)
         return;
     }
     if ((s->int_enable & bits) && msi_enabled(&s->dev)) {
-        error_report_once("pvdbg: msi notify 0x%x", bits);
         trace_reims_wlan_pci_interrupt(bits);
         msi_notify(&s->dev, 0);
-    } else {
-        error_report_once("pvdbg: int 0x%x pending but no msi (en=%d msi=%d)",
-                          bits, s->int_enable, msi_enabled(&s->dev));
     }
 }
 
@@ -320,8 +316,6 @@ static void reims_wlan_pci_rx_frame(ReimsWlanPCIState *s,
     }
     s->rx.producer++;
     s->stat_rx++;
-    error_report_once("pvdbg: rx queued %zu bytes, producer %u", len,
-                      s->rx.producer);
     trace_reims_wlan_pci_rx_frame(len, s->rx.producer);
     reims_wlan_pci_interrupt(s, REIMS_WLAN_INT_RX);
 }
@@ -354,14 +348,10 @@ static void reims_wlan_pci_ap_input(ReimsWlanPCIState *s,
         return;
     }
     if (reims_wlan_pci_radio_send(s, msg, reims_wlan_batch_end(&batch)) < 0) {
-        error_report_once("pvdbg: tx frame dropped, radio down");
         s->stat_drop++;
         trace_reims_wlan_pci_drop("radio down or stalled");
     } else {
         s->stat_tx++;
-        if (len < 256) {
-            error_report("pvdbg: tx mgmt-ish frame %zu bytes to radio", len);
-        }
     }
 }
 

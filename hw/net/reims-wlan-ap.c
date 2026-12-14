@@ -270,7 +270,6 @@ bool reims_wlan_ap_input(struct ReimsWlanPCIState *s,
         switch (fc0 & 0xf0) {
         case FC_PROBE_REQ:
             if (ssid_matches(frame, len, HDR_MGMT + 10, true)) {
-                error_report_once("pvdbg: synthetic ap answers probe");
                 trace_reims_wlan_ap_probe();
                 ap_probe_resp(s, frame + 10);
                 return true;
@@ -278,7 +277,6 @@ bool reims_wlan_ap_input(struct ReimsWlanPCIState *s,
             return false;                 /* someone else's SSID: the air */
         case FC_AUTH:
             if (for_us(s, frame)) {
-                error_report_once("pvdbg: synthetic ap answers auth");
                 trace_reims_wlan_ap_auth();
                 ap_auth_resp(s, frame + 10);
                 return true;
@@ -288,7 +286,6 @@ bool reims_wlan_ap_input(struct ReimsWlanPCIState *s,
             if (for_us(s, frame) &&
                 ssid_matches(frame, len, HDR_MGMT + 4, false)) {
                 s->ap.associated = true;
-                error_report_once("pvdbg: synthetic ap accepts assoc");
                 trace_reims_wlan_ap_assoc();
                 ap_assoc_resp(s, frame + 10);
                 return true;
