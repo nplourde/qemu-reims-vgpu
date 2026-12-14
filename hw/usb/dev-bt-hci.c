@@ -726,12 +726,15 @@ static void usbfs_submit(USBBtHciState *s, BtUrb *u)
     u->urb.status = 0;
     u->urb.actual_length = 0;
     if (ioctl(s->fd, USBDEVFS_SUBMITURB, &u->urb) < 0) {
-        if (errno == ENODEV || errno == ESHUTDOWN) {
+        if (errno == ENODEV) {
             usbfs_gone(s, errno);
-        } else {
+        } else if (errno != ESHUTDOWN && errno != EHOSTUNREACH) {
             warn_report_once("usb-bt-hci: a transfer to the host's adapter "
                              "failed: %s", strerror(errno));
         }
+        /* ESHUTDOWN and EHOSTUNREACH are what a suspended host answers: the
+         * device is there again when it wakes, and the guest's transfer is
+         * resubmitted from reap, not given up on. */
         return;
     }
     u->busy = true;
@@ -823,9 +826,12 @@ static void usbfs_reap(void *opaque)
         }
         u = urb->usercontext;
         u->busy = false;
-        if (urb->status == -ENODEV || urb->status == -ESHUTDOWN) {
+        if (urb->status == -ENODEV) {
             usbfs_gone(s, -urb->status);
         } else if (urb->status && urb->status != -EREMOTEIO) {
+            /* -ESHUTDOWN and -EHOSTUNREACH cancel a transfer when the host
+             * suspends; the adapter comes back with it, so the transfer waits
+             * to be resubmitted below rather than ending the device's life. */
             trace_usb_bt_hci_usbfs_urb_error(urb->endpoint, urb->status);
         }
         if (u->kind == BT_URB_OUT) {
