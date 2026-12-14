@@ -14,7 +14,6 @@
 #include "hw/net/reims-wlan-ap.h"
 #include "hw/net/reims-wlan-pci.h"
 #include "net/net.h"
-#include "qemu/error-report.h"
 #include "trace.h"
 
 /* Frame control, as two bytes. */
