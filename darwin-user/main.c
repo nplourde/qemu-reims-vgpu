@@ -469,6 +469,59 @@ int main(int argc, char **argv)
             darwin_image_trace(&im);
         }
 
+        /*
+         * The dylinker, when the program asks for one. XNU loads it during
+         * exec, between the main executable and the stack, and enters the
+         * process at the *dylinker's* entry, not the program's: a dyld-
+         * linked image is started by dyld reading the stack this same
+         * process is about to write - argc, argv, envv, the apple strings,
+         * and the main image's header at [sp], which is exactly what
+         * stack.c lays down for an image with a dylinker. The recorded
+         * path is a guest path and resolves under the sysroot; the base is
+         * the first address above everything mapped. The seed's dyld is
+         * linked at vmaddr 0 and carries no MH_PIC flag - which is not a
+         * fixed address but its opposite, the link-edit of a zero-based
+         * image that fixes itself up (LC_DYLD_CHAINED_FIXUPS, whose fixups
+         * are self-describing and need only the load base). XNU's own
+         * placement of dyld moves every exec; a deterministic neighbour of
+         * the main image is the same fact without the dice. What
+         * self-relocation is worth is measured by running it: dyld's first
+         * svc, refused by name below, is what the phase 2 gate reads.
+         */
+        const DarwinImage *entry_im = &im;
+        DarwinImage dyld = { };
+        if (darwin_image_has_dylinker(&im)) {
+            const char *dyld_path = path(im.dylinker);
+            uint64_t low, base = TARGET_PAGE_ALIGN(target_mmap_end());
+
+            if (darwin_image_read(&dyld, dyld_path, &why) != 0) {
+                error_report("cannot load the dylinker %s that %s asks "
+                             "for: %s", im.dylinker, filename,
+                             why ? why : "no reason given");
+                exit(1);
+            }
+            low = dyld.min_vmaddr & (uint64_t)TARGET_PAGE_MASK;
+            if (base <= low) {
+                error_report("no address above the main image for the "
+                             "dylinker %s", im.dylinker);
+                exit(1);
+            }
+            if (darwin_image_map(&dyld, base - low, &why) != 0) {
+                error_report("cannot map the dylinker %s: %s", im.dylinker,
+                             why ? why : "no reason given");
+                exit(1);
+            }
+            if (!dyld.have_thread) {
+                error_report("the dylinker %s has no LC_UNIXTHREAD; a dyld "
+                             "entered from LC_MAIN is nobody's contract",
+                             im.dylinker);
+                exit(1);
+            }
+            entry_im = &dyld;
+            if (loader_trace) {
+                darwin_image_trace(&dyld);
+            }
+        }
         /* XNU maps the commpage when the task is created, before any image
          * byte is faulted. Ordering against the stack below is not load-
          * bearing - the regions are disjoint - but "before the first guest
@@ -506,29 +559,16 @@ int main(int argc, char **argv)
         g_free(guest_argv);
 
         /*
-         * The phase line. A program that names a dylinker is asking for
-         * dyld: LC_MAIN is dyld's private contract with the compiler, the
-         * shared cache has to be mapped, and the thread is dyld's to start.
-         * None of that is here yet - that is phase 2, and the refusal says
-         * so with the dylinker's recorded path in it. What is here is the
-         * other branch: a program whose entry is an address, LC_UNIXTHREAD,
-         * needs nothing but what this process has already built - image,
-         * stack, commpage - and runs.
+         * The phase line. A program entered through its dylinker runs from
+         * dyld's entry, and dyld will ask for things - the first of them
+         * refused by name and pc by the dispatch, which is how the next
+         * rung of phase 2 gets picked. What cannot run is the leftover:
+         * LC_MAIN with no dylinker, an address only dyld computes and no
+         * dyld to compute it. The dyld-linked program whose dyld failed to
+         * load never reaches here; that refusal is above, naming the
+         * dylinker and the reason.
          */
-        if (darwin_image_has_dylinker(&im)) {
-            error_report("darwin-user: %s is mapped at slide 0x%" PRIx64
-                         " with entry 0x%" PRIx64 " (%s), a stack at 0x%"
-                         PRIx64 " and a commpage at 0x%" PRIx64
-                         ", and is not started: it asks for its dylinker "
-                         "(%s), and running dyld and the shared cache is "
-                         "phase 2",
-                         filename, im.slide, im.entry_point,
-                         im.have_thread ? "LC_UNIXTHREAD" : "LC_MAIN",
-                         guest_sp, (uint64_t)DARWIN_CP_DATA_ADDRESS,
-                         im.dylinker);
-            exit(1);
-        }
-        if (!im.have_thread) {
+        if (!im.have_thread && !darwin_image_has_dylinker(&im)) {
             error_report("darwin-user: %s has LC_MAIN and no dylinker; "
                          "LC_MAIN is an address only dyld computes, and "
                          "nothing here is dyld", filename);
@@ -549,12 +589,12 @@ int main(int argc, char **argv)
              * stack for argc rather than a register - so zeroes are the
              * defined part of the behaviour, not a shortcut past it.
              */
-            regs.pc = im.entry_point;
+            regs.pc = entry_im->entry_point;
             regs.sp = guest_sp;
 
             ts->ts_tid = qemu_get_thread_id();
             info->load_bias = im.slide;
-            info->entry = im.entry_point;
+            info->entry = entry_im->entry_point;
             info->start_stack = guest_sp;
             /* First address past everything mapped: what the brk grows
              * above, and what the shared cache will be placed against. */
@@ -581,9 +621,11 @@ int main(int argc, char **argv)
             signal_init();
 
             if (loader_trace) {
-                error_report("starting %s at pc 0x%" PRIx64 " sp 0x%" PRIx64,
-                             filename, (uint64_t)regs.pc,
-                             (uint64_t)regs.sp);
+                error_report("starting %s at pc 0x%" PRIx64 " sp 0x%" PRIx64
+                             "%s", filename, (uint64_t)regs.pc,
+                             (uint64_t)regs.sp,
+                             entry_im == &im ? ""
+                                              : " (the dylinker's entry)");
             }
 
             target_cpu_init(env, &regs);
