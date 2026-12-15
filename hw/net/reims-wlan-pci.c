@@ -16,10 +16,11 @@
  * and strips it, and the guest's channel and MAC choices reach the host as
  * registers, which the device turns into wire messages.
  *
- * Synthetic access point ("reims") and its netdev= uplink come with the
- * next device commit: until then every frame routes to the radio both ways,
- * which is what the Phase 1 bring-up (guest to air and back) exercises, and
- * reims_wlan_ap_input() is where the split lands.
+ * The synthetic access point ("reims") answers authentication and
+ * association itself; data frames of its BSS leave through the netdev=
+ * uplink (ap_bridge) and what arrives from that netdev is wrapped back
+ * into the air as FromDS data. reims_wlan_ap_input() is where the split
+ * lives: everything else routes to the radio socket both ways.
  *
  * Interrupts are MSI only, one vector: the card offers no INTx, and a guest
  * that has not enabled MSI still sees INT_STATUS but gets no signal.
