@@ -59,9 +59,11 @@ OBJECT_DECLARE_SIMPLE_TYPE(ReimsWlanPCIState, REIMS_WLAN_PCI)
 #define REIMS_WLAN_REG_MAC_LO         0x030 /* W MAC low half */
 #define REIMS_WLAN_REG_MAC_HI         0x034 /* W MAC high 16 bits */
 #define REIMS_WLAN_REG_MAC_KICK       0x038 /* W any write sends SetMac now */
-#define REIMS_WLAN_REG_CHANNEL_REQ    0x03c /* W SetChannel; the helper's
-                                             * regulatory list is the gate,
-                                             * not this device */
+#define REIMS_WLAN_REG_CHANNEL_REQ    0x03c /* W SetChannel: 1 to 233, any
+                                             * band's channel number; other
+                                             * values are ignored. The
+                                             * helper's regulatory list is
+                                             * the gate past that */
 /* 0x040 reserved: the helper's own counters stay on the host, where its
  * log reads them; STAT_* above counts what crossed this device. */
 
@@ -116,6 +118,14 @@ typedef struct ReimsWlanDesc {
  */
 #define REIMS_WLAN_PCI_RECONNECT_MS 2000
 
+/*
+ * The channels a guest may ask for: no band numbers one above 233 (6 GHz's
+ * last), and none is 0. And how often the helper is asked to retune, at
+ * most: a guest that hops faster gets the last channel it asked for, late.
+ */
+#define REIMS_WLAN_PCI_CHANNEL_MAX     233
+#define REIMS_WLAN_PCI_CHANNEL_GAP_MS  500
+
 /* One ring's guest-side words, as the guest wrote them. */
 typedef struct ReimsWlanRing {
     uint64_t base;
@@ -137,6 +147,11 @@ struct ReimsWlanPCIState {
     QEMUTimer *reconnect;
     bool connecting;        /* a nonblocking connect waits for writable */
 
+    /* A stopped VM's memory is not written: the socket is not read and the
+     * beacon does not fire until it runs again. */
+    bool vm_running;
+    VMChangeStateEntry *vm_state;
+
     /* Rings: the guest's words, kept as the guest wrote them. */
     ReimsWlanRing rx, tx;
 
@@ -144,8 +159,13 @@ struct ReimsWlanPCIState {
     uint32_t int_enable;
     uint32_t control;
 
-    /* The channel the guest last asked for, what REG_CHANNEL answers. */
+    /* The channel the guest last asked for, what REG_CHANNEL answers; the
+     * one the helper was last told, and when (realtime ms); the timer that
+     * tells it the newer one once the gap has passed. */
     uint16_t channel;
+    uint16_t channel_sent;
+    int64_t channel_sent_ms;
+    QEMUTimer *channel_timer;
 
     /* The MAC staged by MAC_LO/HI for the next MAC_KICK. */
     uint8_t mac[6];
@@ -159,6 +179,15 @@ struct ReimsWlanPCIState {
     ReimsWlanAP ap;
     NICConf conf;
     NICState *nic;
+
+    /* Isolation knobs for debugging the join, all off unless asked for:
+     * x-ap-quiet hears the BSS's frames and answers none, x-ap-silent sends
+     * no beacon, x-ap-noassoc stalls the join at authentication, and
+     * x-no-bridge-rx drops what the netdev sends the guest. */
+    bool ap_quiet;
+    bool ap_silent;
+    bool ap_noassoc;
+    bool no_bridge_rx;
 
     /* Bounce buffers: frames never larger than REIMS_WLAN_MAX_FRAME cross
      * either boundary, and one receive holds a whole batch. */

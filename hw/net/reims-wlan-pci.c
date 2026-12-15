@@ -43,6 +43,7 @@
 #include "hw/pci/msi.h"
 #include "hw/pci/pci_device.h"
 #include "migration/vmstate.h"
+#include "system/runstate.h"
 #include "trace.h"
 
 /* The largest ring the guest may ask for, in descriptors. */
@@ -59,6 +60,15 @@ static bool reims_wlan_count_valid(uint32_t count)
 /* ------------------------------------------------------------------ *
  * Interrupts
  * ------------------------------------------------------------------ */
+
+/* The status bits that signal now: enabled, and with the card enabled. */
+static uint32_t reims_wlan_pci_int_armed(ReimsWlanPCIState *s)
+{
+    if (!(s->control & REIMS_WLAN_CTRL_ENABLE)) {
+        return 0;
+    }
+    return s->int_status & s->int_enable;
+}
 
 static void reims_wlan_pci_interrupt(ReimsWlanPCIState *s, uint32_t bits)
 {
@@ -111,6 +121,9 @@ static void reims_wlan_pci_radio_down(ReimsWlanPCIState *s)
     }
     s->radio_hello = false;
     s->connecting = false;
+    /* the helper that answers next knows no channel of ours: the guest's
+     * next request goes, even the same one */
+    s->channel_sent = 0;
     if (was) {
         reims_wlan_pci_interrupt(s, REIMS_WLAN_INT_RADIO);
     }
@@ -186,6 +199,18 @@ static void reims_wlan_pci_radio_read(void *opaque)
     reims_wlan_pci_radio_down(s);
 }
 
+/* The socket is read while the VM runs, as reading it writes the guest's
+ * ring; a stopped VM's messages wait in the socket. */
+static void reims_wlan_pci_radio_watch(ReimsWlanPCIState *s)
+{
+    if (s->radio_fd < 0 || s->connecting) {
+        return;
+    }
+    qemu_set_fd_handler(s->radio_fd,
+                        s->vm_running ? reims_wlan_pci_radio_read : NULL,
+                        NULL, s);
+}
+
 /* A connect that answered EINPROGRESS/EAGAIN completes writable. */
 static void reims_wlan_pci_radio_writable(void *opaque)
 {
@@ -199,7 +224,7 @@ static void reims_wlan_pci_radio_writable(void *opaque)
         return;
     }
     s->connecting = false;
-    qemu_set_fd_handler(s->radio_fd, reims_wlan_pci_radio_read, NULL, s);
+    reims_wlan_pci_radio_watch(s);
     /* REG_RADIO still reads 0: up is the helper's Hello, not the socket. */
 }
 
@@ -230,7 +255,7 @@ static void reims_wlan_pci_reconnect(void *opaque)
     if (connect(fd, (struct sockaddr *)&addr, sizeof addr) == 0) {
         s->radio_fd = fd;
         s->connecting = false;
-        qemu_set_fd_handler(fd, reims_wlan_pci_radio_read, NULL, s);
+        reims_wlan_pci_radio_watch(s);
         return;
     }
     if (errno == EAGAIN || errno == EALREADY || errno == EINPROGRESS) {
@@ -257,7 +282,7 @@ static void reims_wlan_pci_send_mac(ReimsWlanPCIState *s)
     }
 }
 
-static void reims_wlan_pci_send_channel(ReimsWlanPCIState *s, uint16_t chan)
+static bool reims_wlan_pci_send_channel(ReimsWlanPCIState *s, uint16_t chan)
 {
     uint8_t msg[3];
 
@@ -265,7 +290,39 @@ static void reims_wlan_pci_send_channel(ReimsWlanPCIState *s, uint16_t chan)
     reims_wlan_wire_put16(msg + 1, chan);
     if (reims_wlan_pci_radio_send(s, msg, sizeof msg) < 0) {
         s->stat_drop++;
+        return false;
     }
+    return true;
+}
+
+/* The channel the guest asked for last goes to the helper, unless the
+ * helper is already on it; a retune comes at most once per gap, and one
+ * asked for sooner waits for the gap's end, when the timer sends whatever
+ * the guest asked for last by then. */
+static void reims_wlan_pci_channel_flush(ReimsWlanPCIState *s)
+{
+    int64_t now = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
+
+    if (s->channel == 0 || s->channel == s->channel_sent) {
+        return;
+    }
+    if (now - s->channel_sent_ms < REIMS_WLAN_PCI_CHANNEL_GAP_MS) {
+        if (!timer_pending(s->channel_timer)) {
+            timer_mod(s->channel_timer,
+                      s->channel_sent_ms + REIMS_WLAN_PCI_CHANNEL_GAP_MS);
+        }
+        trace_reims_wlan_pci_channel_deferred(s->channel);
+        return;
+    }
+    if (reims_wlan_pci_send_channel(s, s->channel)) {
+        s->channel_sent = s->channel;
+        s->channel_sent_ms = now;
+    }
+}
+
+static void reims_wlan_pci_channel_timer(void *opaque)
+{
+    reims_wlan_pci_channel_flush(opaque);
 }
 
 /* ------------------------------------------------------------------ *
@@ -457,11 +514,22 @@ static void reims_wlan_pci_write(void *opaque, hwaddr addr, uint64_t val,
         s->int_status &= ~(uint32_t)val; /* write a 1 to clear */
         return;
     case REIMS_WLAN_REG_INT_ENABLE:
-        s->int_enable = (uint32_t)val;
+    case REIMS_WLAN_REG_CONTROL: {
+        /* a bit that was pending before it was enabled signals now: the
+         * guest that enables last hears what came first */
+        uint32_t armed = reims_wlan_pci_int_armed(s);
+
+        if (addr == REIMS_WLAN_REG_INT_ENABLE) {
+            s->int_enable = (uint32_t)val;
+        } else {
+            s->control = (uint32_t)val;
+        }
+        armed = reims_wlan_pci_int_armed(s) & ~armed;
+        if (armed) {
+            reims_wlan_pci_interrupt(s, armed);
+        }
         return;
-    case REIMS_WLAN_REG_CONTROL:
-        s->control = (uint32_t)val;
-        return;
+    }
     case REIMS_WLAN_REG_MAC_LO:
         s->mac[0] = val & 0xff;
         s->mac[1] = (val >> 8) & 0xff;
@@ -476,11 +544,15 @@ static void reims_wlan_pci_write(void *opaque, hwaddr addr, uint64_t val,
         reims_wlan_pci_send_mac(s);
         return;
     case REIMS_WLAN_REG_CHANNEL_REQ:
-        s->channel = (uint16_t)val; /* what the guest asked for; the helper's
-                                     * regulatory list decides what the radio
-                                     * is on, and the next S2-style test is
-                                     * the authority on that */
-        reims_wlan_pci_send_channel(s, (uint16_t)val);
+        /* a number no band has is not passed on, nor cut down to one it
+         * has; past that, the helper's regulatory list decides what the
+         * radio is on, and the next S2-style test is the authority on that */
+        if (val == 0 || val > REIMS_WLAN_PCI_CHANNEL_MAX) {
+            trace_reims_wlan_pci_channel_rejected(val);
+            return;
+        }
+        s->channel = (uint16_t)val;
+        reims_wlan_pci_channel_flush(s);
         return;
     case REIMS_WLAN_REG_RX_BASE:
         s->rx.base = val;
@@ -529,6 +601,18 @@ static const MemoryRegionOps reims_wlan_pci_ops = {
  * Device life
  * ------------------------------------------------------------------ */
 
+/* A stopped VM - paused, migrating, saving - gets no DMA: the socket waits
+ * unread and the beacon lapses until it runs again. */
+static void reims_wlan_pci_vm_state_change(void *opaque, bool running,
+                                           RunState state)
+{
+    ReimsWlanPCIState *s = opaque;
+
+    s->vm_running = running;
+    reims_wlan_pci_radio_watch(s);
+    reims_wlan_ap_run(s, running);
+}
+
 static void reims_wlan_pci_realize(PCIDevice *pdev, Error **errp)
 {
     ReimsWlanPCIState *s = REIMS_WLAN_PCI(pdev);
@@ -548,6 +632,12 @@ static void reims_wlan_pci_realize(PCIDevice *pdev, Error **errp)
     pci_register_bar(pdev, 0, PCI_BASE_ADDRESS_SPACE_MEMORY, &s->mmio);
 
     s->radio_fd = -1;
+    s->vm_running = runstate_is_running();
+    s->vm_state = qemu_add_vm_change_state_handler(
+        reims_wlan_pci_vm_state_change, s);
+    s->channel_timer = timer_new_ms(QEMU_CLOCK_REALTIME,
+                                    reims_wlan_pci_channel_timer, s);
+    s->channel_sent_ms = -REIMS_WLAN_PCI_CHANNEL_GAP_MS;
     s->reconnect = timer_new_ms(QEMU_CLOCK_REALTIME, reims_wlan_pci_reconnect,
                                 s);
     if (s->radio_path) {
@@ -564,8 +654,12 @@ static void reims_wlan_pci_exit(PCIDevice *pdev)
 {
     ReimsWlanPCIState *s = REIMS_WLAN_PCI(pdev);
 
+    qemu_del_vm_change_state_handler(s->vm_state);
+    s->vm_state = NULL;
     reims_wlan_ap_stop(s);
     reims_wlan_ap_net_exit(s);
+    timer_free(s->channel_timer);
+    s->channel_timer = NULL;
     timer_del(s->reconnect);
     timer_free(s->reconnect);
     if (s->radio_fd >= 0) {
@@ -589,6 +683,7 @@ static void reims_wlan_pci_reset(Object *obj, ResetType type)
     s->int_enable = 0;
     s->control = 0;
     s->channel = 0;
+    timer_del(s->channel_timer);
     s->stat_rx = s->stat_tx = s->stat_drop = 0;
     reims_wlan_ap_reset(s);
 }
@@ -617,6 +712,30 @@ static const VMStateDescription vmstate_reims_wlan_ring = {
     }
 };
 
+/* The AP's association, so that a restored guest is still joined; a BSS no
+ * one joined has nothing worth sending. */
+static bool reims_wlan_ap_state_needed(void *opaque)
+{
+    ReimsWlanPCIState *s = opaque;
+
+    return s->ap.associated || s->ap.sta_valid;
+}
+
+static const VMStateDescription vmstate_reims_wlan_ap = {
+    .name = "reims-wlan-pci/ap",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = reims_wlan_ap_state_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(ap.associated, ReimsWlanPCIState),
+        VMSTATE_UINT16(ap.seq, ReimsWlanPCIState),
+        VMSTATE_UINT64(ap.tspec, ReimsWlanPCIState),
+        VMSTATE_UINT8_ARRAY(ap.sta, ReimsWlanPCIState, 6),
+        VMSTATE_BOOL(ap.sta_valid, ReimsWlanPCIState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_reims_wlan_pci = {
     .name = "reims-wlan-pci",
     .version_id = 1,
@@ -637,6 +756,10 @@ static const VMStateDescription vmstate_reims_wlan_pci = {
         VMSTATE_STRUCT(tx, ReimsWlanPCIState, 0, vmstate_reims_wlan_ring,
                        ReimsWlanRing),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_reims_wlan_ap,
+        NULL
     }
 };
 
@@ -647,6 +770,11 @@ static const Property reims_wlan_pci_properties[] = {
     /* The synthetic AP's uplink. Without it the BSS exists and answers,
      * and the bridge has nowhere to send: only AWDL works. */
     DEFINE_NIC_PROPERTIES(ReimsWlanPCIState, conf),
+    /* Isolation knobs for debugging the join; see the state's fields. */
+    DEFINE_PROP_BOOL("x-ap-quiet", ReimsWlanPCIState, ap_quiet, false),
+    DEFINE_PROP_BOOL("x-ap-silent", ReimsWlanPCIState, ap_silent, false),
+    DEFINE_PROP_BOOL("x-ap-noassoc", ReimsWlanPCIState, ap_noassoc, false),
+    DEFINE_PROP_BOOL("x-no-bridge-rx", ReimsWlanPCIState, no_bridge_rx, false),
 };
 
 static void reims_wlan_pci_class_init(ObjectClass *klass, const void *data)

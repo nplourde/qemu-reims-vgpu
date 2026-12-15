@@ -79,6 +79,9 @@ static void ap_sta(const ReimsWlanPCIState *s, uint8_t out[6])
  * across boots, so this is the only way to know it. */
 static void ap_learn(struct ReimsWlanPCIState *s, const uint8_t *frame)
 {
+    if (frame[10] & 1) {
+        return;                           /* a group address is no station */
+    }
     if (!s->ap.sta_valid || memcmp(s->ap.sta, frame + 10, 6) != 0) {
         memcpy(s->ap.sta, frame + 10, 6);
         s->ap.sta_valid = true;
@@ -292,7 +295,7 @@ bool reims_wlan_ap_input(struct ReimsWlanPCIState *s,
     if (len < HDR_MGMT) {
         return false;
     }
-    if (getenv("REIMS_WLAN_AP_QUIET")) {
+    if (s->ap_quiet) {
         return true;                      /* isolation: hear, but never answer */
     }
     fc0 = frame[0];
@@ -318,7 +321,7 @@ bool reims_wlan_ap_input(struct ReimsWlanPCIState *s,
         case FC_ASSOC_REQ:
             if (for_us(s, frame) &&
                 ssid_matches(frame, len, HDR_MGMT + 4, false)) {
-                if (getenv("REIMS_WLAN_AP_NOASSOC")) {
+                if (s->ap_noassoc) {
                     return true;          /* isolation: stall the join at S_AUTH */
                 }
                 s->ap.associated = true;
@@ -389,7 +392,7 @@ static ssize_t reims_wlan_ap_receive(NetClientState *nc, const uint8_t *buf,
         s->stat_drop++;
         return size;                      /* not Ethernet: drop it */
     }
-    if (getenv("REIMS_WLAN_NO_BRIDGE_RX")) {
+    if (s->no_bridge_rx) {
         s->stat_drop++;                   /* isolation experiment */
         return size;
     }
@@ -455,14 +458,19 @@ void reims_wlan_ap_net_exit(struct ReimsWlanPCIState *s)
  * The beacon: the guest's join is only believable if the BSS is alive,
  * and realtime keeps it alive through a guest that has nothing to run.
  * Without an enabled ring there is no one to hear it, so the timer just
- * keeps time: a silent guest should not see a STAT_DROP counter race.
+ * keeps time: a silent guest should not see a STAT_DROP counter race. A
+ * stopped VM hears nothing either, and its memory is not written: the
+ * timer lapses, and the VM's next run arms it again.
  */
 static void reims_wlan_ap_beacon(void *opaque)
 {
     struct ReimsWlanPCIState *s = opaque;
 
+    if (!s->vm_running) {
+        return;
+    }
     if ((s->control & REIMS_WLAN_CTRL_ENABLE) && s->rx.count &&
-        !getenv("REIMS_WLAN_AP_SILENT")) {
+        !s->ap_silent) {
         ap_beacon_frame(s);
     }
     timer_mod(s->ap.beacon,
@@ -483,6 +491,17 @@ void reims_wlan_ap_stop(struct ReimsWlanPCIState *s)
     timer_del(s->ap.beacon);
     timer_free(s->ap.beacon);
     s->ap.beacon = NULL;
+}
+
+void reims_wlan_ap_run(struct ReimsWlanPCIState *s, bool running)
+{
+    if (!running) {
+        timer_del(s->ap.beacon);
+    } else if (!timer_pending(s->ap.beacon)) {
+        timer_mod(s->ap.beacon,
+                  qemu_clock_get_ns(QEMU_CLOCK_REALTIME) +
+                  REIMS_WLAN_AP_BEACON_NS);
+    }
 }
 
 void reims_wlan_ap_reset(struct ReimsWlanPCIState *s)
