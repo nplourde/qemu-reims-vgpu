@@ -40,6 +40,7 @@
 #include "qemu/module.h"
 #include "qemu/queue.h"
 #include "qemu/sockets.h"
+#include "qemu/timer.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/usb/usb.h"
 #include "migration/vmstate.h"
@@ -124,6 +125,19 @@ static const struct {
 #define BT_USBFS_ACL_SIZE  4096
 /* the adapter's interfaces, at most, that the device takes */
 #define BT_USBFS_IFACES    8
+/*
+ * A transfer the host will not take now (it is suspending, or suspended) is
+ * tried again later, first after 100 ms, then after twice as long each time,
+ * to 2 s at most. A transfer from the adapter that fails this many times in
+ * a row is tried again the same way, not at once, so that one that fails as
+ * soon as it is submitted (-EPROTO) does not keep QEMU busy.
+ */
+#define BT_USBFS_RETRY_MIN_MS  100
+#define BT_USBFS_RETRY_MAX_MS  2000
+#define BT_USBFS_URB_ERRORS    4
+/* the guest's commands and ACL, at most, that wait for the host to take
+ * them; more are dropped */
+#define BT_USBFS_OUT_WAIT      64
 
 #define EP_EVT   1
 #define EP_ACL   2
@@ -152,8 +166,11 @@ typedef struct BtUrb {
     USBBtHciState *s;
     int kind;
     bool busy;
+    /* failures in a row, of a transfer from the adapter */
+    unsigned errors;
     uint8_t *buf;
     QLIST_ENTRY(BtUrb) next;
+    QSIMPLEQ_ENTRY(BtUrb) wait;
     struct usbdevfs_urb urb;    /* last: it ends in a flexible array */
 } BtUrb;
 
@@ -195,6 +212,12 @@ struct USBBtHciState {
     BtUrb *evt_urb;
     BtUrb *acl_urbs[BT_USBFS_ACL_URBS];
     QLIST_HEAD(, BtUrb) out_urbs;
+    /* the guest's transfers that the host did not take yet, in order */
+    QSIMPLEQ_HEAD(, BtUrb) out_wait;
+    unsigned out_waiting;
+    /* tries again what the host did not take, or what kept failing */
+    QEMUTimer *retry;
+    int64_t retry_ms;
     /* what came in so far of an event, and of ACL */
     uint8_t evt_in[HCI_EVENT_MAX];
     size_t evt_in_len;
@@ -204,6 +227,7 @@ struct USBBtHciState {
 };
 
 static void usbfs_resume(USBBtHciState *s);
+static void usbfs_restart(USBBtHciState *s);
 static void usbfs_send(USBBtHciState *s, uint8_t type, const uint8_t *data,
                        size_t len);
 
@@ -529,7 +553,16 @@ static void usb_bt_hci_handle_reset(USBDevice *dev)
     bt_queue_clear(&s->acl);
     s->acl_out_len = 0;
     s->wmt_replies = 0;
+    /* what came in of a packet from the adapter before is not the new
+     * guest's */
+    s->evt_in_len = 0;
+    s->acl_in_len = 0;
     usb_bt_hci_set_reading(s, true);
+    if (s->usbfs) {
+        /* already reading or not, the adapter's transfers that wait (on a
+         * suspended host, after failures) go again now */
+        usbfs_restart(s);
+    }
 }
 
 static void usb_bt_hci_handle_control(USBDevice *dev, USBPacket *p,
@@ -714,30 +747,49 @@ static void usbfs_gone(USBBtHciState *s, int err)
     }
     s->usbfs_gone = true;
     qemu_set_fd_handler(s->fd, NULL, NULL, NULL);
+    timer_del(s->retry);
     error_report("usb-bt-hci: the host's Bluetooth adapter is gone (%s); "
                  "the guest's controller no longer answers", strerror(err));
 }
 
-static void usbfs_submit(USBBtHciState *s, BtUrb *u)
+static void usbfs_retry_later(USBBtHciState *s)
 {
-    if (s->usbfs_gone || u->busy) {
-        return;
+    if (!s->usbfs_gone && !timer_pending(s->retry)) {
+        trace_usb_bt_hci_usbfs_retry(s->retry_ms);
+        timer_mod(s->retry,
+                  qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + s->retry_ms);
+    }
+}
+
+/* 0 when the transfer is in flight, or -errno */
+static int usbfs_submit(USBBtHciState *s, BtUrb *u)
+{
+    if (s->usbfs_gone) {
+        return -ENODEV;
+    }
+    if (u->busy) {
+        return 0;
     }
     u->urb.status = 0;
     u->urb.actual_length = 0;
     if (ioctl(s->fd, USBDEVFS_SUBMITURB, &u->urb) < 0) {
-        if (errno == ENODEV) {
-            usbfs_gone(s, errno);
-        } else if (errno != ESHUTDOWN && errno != EHOSTUNREACH) {
+        int err = errno;
+
+        if (err == ENODEV) {
+            usbfs_gone(s, err);
+        } else if (err == ESHUTDOWN || err == EHOSTUNREACH) {
+            /* what a suspending or suspended host answers: the adapter is
+             * there again when it wakes, so the transfer is tried again
+             * later rather than given up on, as nothing else would */
+            usbfs_retry_later(s);
+        } else {
             warn_report_once("usb-bt-hci: a transfer to the host's adapter "
-                             "failed: %s", strerror(errno));
+                             "failed: %s", strerror(err));
         }
-        /* ESHUTDOWN and EHOSTUNREACH are what a suspended host answers: the
-         * device is there again when it wakes, and the guest's transfer is
-         * resubmitted from reap, not given up on. */
-        return;
+        return -err;
     }
     u->busy = true;
+    return 0;
 }
 
 static BtUrb *usbfs_urb_new(USBBtHciState *s, int kind, uint8_t type,
@@ -774,6 +826,60 @@ static void usbfs_resume(USBBtHciState *s)
     }
 }
 
+/* the guest's transfers that wait go, in order, as far as the host takes
+ * them */
+static void usbfs_send_waiting(USBBtHciState *s)
+{
+    BtUrb *u;
+
+    while ((u = QSIMPLEQ_FIRST(&s->out_wait))) {
+        int ret = usbfs_submit(s, u);
+
+        if (ret == -ESHUTDOWN || ret == -EHOSTUNREACH) {
+            return;
+        }
+        QSIMPLEQ_REMOVE_HEAD(&s->out_wait, wait);
+        s->out_waiting--;
+        if (ret < 0) {
+            usbfs_urb_free(u);
+        } else {
+            QLIST_INSERT_HEAD(&s->out_urbs, u, next);
+        }
+    }
+}
+
+/* everything that waits goes again: at the retry timer, and at the guest's
+ * reset */
+static void usbfs_restart(USBBtHciState *s)
+{
+    if (s->fd < 0 || s->usbfs_gone) {
+        return;
+    }
+    usbfs_send_waiting(s);
+    if (s->reading) {
+        usbfs_resume(s);
+    }
+}
+
+static void usbfs_retry(void *opaque)
+{
+    USBBtHciState *s = opaque;
+    bool failing = false;
+    unsigned i;
+
+    s->retry_ms = MIN(s->retry_ms * 2, BT_USBFS_RETRY_MAX_MS);
+    usbfs_restart(s);
+    for (i = 0; i < BT_USBFS_ACL_URBS; i++) {
+        failing |= s->acl_urbs[i]->errors >= BT_USBFS_URB_ERRORS;
+    }
+    failing |= s->evt_urb->errors >= BT_USBFS_URB_ERRORS;
+    /* the host took everything, and nothing is failing: the next wait
+     * starts short again */
+    if (!timer_pending(s->retry) && !failing) {
+        s->retry_ms = BT_USBFS_RETRY_MIN_MS;
+    }
+}
+
 static void usbfs_send(USBBtHciState *s, uint8_t type, const uint8_t *data,
                        size_t len)
 {
@@ -802,12 +908,28 @@ static void usbfs_send(USBBtHciState *s, uint8_t type, const uint8_t *data,
     default:
         return;
     }
-    usbfs_submit(s, u);
-    if (!u->busy) {
+    /* behind the transfers that wait, if any: commands go in order */
+    if (QSIMPLEQ_EMPTY(&s->out_wait)) {
+        int ret = usbfs_submit(s, u);
+
+        if (ret == 0) {
+            QLIST_INSERT_HEAD(&s->out_urbs, u, next);
+            return;
+        }
+        if (ret != -ESHUTDOWN && ret != -EHOSTUNREACH) {
+            usbfs_urb_free(u);
+            return;
+        }
+    }
+    if (s->out_waiting >= BT_USBFS_OUT_WAIT) {
+        warn_report_once("usb-bt-hci: the host's adapter took nothing for "
+                         "too long; the guest's transfers are dropped");
         usbfs_urb_free(u);
         return;
     }
-    QLIST_INSERT_HEAD(&s->out_urbs, u, next);
+    QSIMPLEQ_INSERT_TAIL(&s->out_wait, u, wait);
+    s->out_waiting++;
+    usbfs_retry_later(s);
 }
 
 static void usbfs_reap(void *opaque)
@@ -824,11 +946,14 @@ static void usbfs_reap(void *opaque)
             }
             return;
         }
+        bool ok;
+
         u = urb->usercontext;
         u->busy = false;
+        ok = urb->status == 0 || urb->status == -EREMOTEIO;
         if (urb->status == -ENODEV) {
             usbfs_gone(s, -urb->status);
-        } else if (urb->status && urb->status != -EREMOTEIO) {
+        } else if (!ok) {
             /* -ESHUTDOWN and -EHOSTUNREACH cancel a transfer when the host
              * suspends; the adapter comes back with it, so the transfer waits
              * to be resubmitted below rather than ending the device's life. */
@@ -839,9 +964,24 @@ static void usbfs_reap(void *opaque)
             usbfs_urb_free(u);
             continue;
         }
-        if (urb->status == 0 || urb->status == -EREMOTEIO) {
+        if (ok) {
+            u->errors = 0;
+            s->retry_ms = BT_USBFS_RETRY_MIN_MS;
             usbfs_gather(s, u->kind == BT_URB_EVT, u->buf,
                          urb->actual_length);
+        } else {
+            /* what was lost broke the stream: what came in of a packet so
+             * far is dropped, and the next transfer starts a new one */
+            if (u->kind == BT_URB_EVT) {
+                s->evt_in_len = 0;
+            } else {
+                s->acl_in_len = 0;
+            }
+            if (++u->errors >= BT_USBFS_URB_ERRORS) {
+                /* failing again and again: tried again later, not now */
+                usbfs_retry_later(s);
+                continue;
+            }
         }
         /* while the guest's queues are full, the transfer waits */
         if (s->reading) {
@@ -954,6 +1094,8 @@ static bool usbfs_open(USBBtHciState *s, Error **errp)
         s->acl_urbs[i] = usbfs_urb_new(s, BT_URB_ACL, USBDEVFS_URB_TYPE_BULK,
                                        s->ep_bulk_in, BT_USBFS_ACL_SIZE);
     }
+    s->retry = timer_new_ms(QEMU_CLOCK_REALTIME, usbfs_retry, s);
+    s->retry_ms = BT_USBFS_RETRY_MIN_MS;
     qemu_set_fd_handler(s->fd, usbfs_reap, usbfs_reap, s);
     return true;
 }
@@ -970,6 +1112,8 @@ static void usbfs_close(USBBtHciState *s)
         return;
     }
     qemu_set_fd_handler(s->fd, NULL, NULL, NULL);
+    timer_free(s->retry);
+    s->retry = NULL;
     s->reading = false;
     if (!s->usbfs_gone) {
         busy = s->evt_urb->busy;
@@ -1017,6 +1161,11 @@ static void usbfs_close(USBBtHciState *s)
         QLIST_REMOVE(u, next);
         usbfs_urb_free(u);
     }
+    while ((u = QSIMPLEQ_FIRST(&s->out_wait))) {
+        QSIMPLEQ_REMOVE_HEAD(&s->out_wait, wait);
+        usbfs_urb_free(u);
+    }
+    s->out_waiting = 0;
     usbfs_urb_free(s->evt_urb);
     s->evt_urb = NULL;
     for (i = 0; i < BT_USBFS_ACL_URBS; i++) {
@@ -1096,6 +1245,7 @@ static void usb_bt_hci_realize(USBDevice *dev, Error **errp)
         }
         s->usbfs = true;
         QLIST_INIT(&s->out_urbs);
+        QSIMPLEQ_INIT(&s->out_wait);
         if (!usbfs_open(s, errp)) {
             close(s->fd);
             s->fd = -1;
