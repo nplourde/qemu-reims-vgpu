@@ -18,6 +18,7 @@
 #include "qapi/qapi-builtin-visit.h"
 #include "qapi/qapi-type-infos-common.h"
 #include "qapi/visitor.h"
+#include "qemu/atomic.h"
 #include "qemu/config-file.h"
 #include "qom/compat-properties.h"
 #include "qom/object_interfaces.h"
@@ -25,6 +26,7 @@
 #include "qemu/madvise.h"
 #include "qemu/cutils.h"
 #include "qemu/error-report.h"
+#include "qemu/thread.h"
 #include "qemu/units.h"
 #include "hw/core/qdev.h"
 
@@ -347,10 +349,23 @@ size_t host_memory_backend_pagesize(HostMemoryBackend *memdev)
  * pages, which would keep them where they are. A range it cannot collapse
  * stays on its pages; one line says how much is on huge pages, and the first
  * failure. An async prealloc (prealloc-context) has not run yet here: none.
+ *
+ * A 2 MiB page is a huge page only over 4 KiB base pages, and the collapse
+ * is for a preallocated shared backend of base pages alone whose async
+ * prealloc, if any, has not run yet.
  */
+static bool host_memory_backend_collapse_runs(HostMemoryBackend *backend,
+                                              size_t pagesize, bool async)
+{
+    return backend->prealloc && backend->share &&
+           !(async && backend->prealloc_context) &&
+           memory_region_get_fd(&backend->mr) >= 0 && pagesize == 4 * KiB;
+}
+
 static void host_memory_backend_collapse(HostMemoryBackend *backend,
                                          void *ptr, uint64_t sz,
-                                         size_t pagesize, bool async)
+                                         size_t pagesize, bool async,
+                                         uint64_t *so_far)
 {
 #if defined(CONFIG_LINUX) && (defined(__x86_64__) || defined(__aarch64__))
 #ifndef MADV_COLLAPSE
@@ -364,16 +379,16 @@ static void host_memory_backend_collapse(HostMemoryBackend *backend,
     int64_t t0;
     int err = 0;
 
-    /* A 2 MiB page is a huge page only over 4 KiB base pages. */
-    if (!backend->prealloc || !backend->share ||
-        (async && backend->prealloc_context) ||
-        memory_region_get_fd(&backend->mr) < 0 || pagesize != 4 * KiB) {
+    if (!host_memory_backend_collapse_runs(backend, pagesize, async)) {
         return;
     }
     t0 = g_get_monotonic_time();
     for (uintptr_t addr = start; addr < end; addr += huge) {
         if (madvise((void *)addr, huge, MADV_COLLAPSE) == 0) {
             done += huge;
+            if (so_far) {
+                qatomic_set(so_far, done);
+            }
         } else if (!err) {
             err = errno;
         }
@@ -383,6 +398,81 @@ static void host_memory_backend_collapse(HostMemoryBackend *backend,
                 "huge pages after MADV_COLLAPSE, in %" PRId64 " ms%s%s",
                 name, done, sz, (g_get_monotonic_time() - t0) / 1000,
                 err ? "; first failure: " : "", err ? strerror(err) : "");
+#endif
+}
+
+/*
+ * MADV_COLLAPSE asks the kernel to compact memory for every range it puts
+ * on a huge page, and on a fragmented host one range's compaction can go on
+ * reclaiming and retrying for minutes, or forever: a boot once waited inside
+ * a single madvise before its first vCPU existed, with 8 GiB already
+ * preallocated and no way to signal it. So the collapse runs on a thread of
+ * its own and a boot waits at most COLLAPSE_DEADLINE_MS for it, then
+ * proceeds with whatever is on huge pages by then; the thread's own line
+ * still says how much that ended up being, whenever it ends. A madvise in
+ * flight cannot be cancelled from QEMU; one stuck in the kernel ends when
+ * the process does, and a stop that times out SIGKILLs QEMU, which ends it
+ * too. The argument block is left allocated when the thread outruns the
+ * wait: it is one per backend, and freeing it under a still-running thread
+ * is a race for no reason.
+ */
+#define COLLAPSE_DEADLINE_MS 60000
+
+typedef struct HostMemoryBackendCollapse {
+    HostMemoryBackend *backend;
+    void *ptr;
+    uint64_t sz;
+    size_t pagesize;
+    bool async;
+    uint64_t so_far;
+    bool finished;
+} HostMemoryBackendCollapse;
+
+static void *host_memory_backend_collapse_thread(void *arg)
+{
+    HostMemoryBackendCollapse *c = arg;
+
+    host_memory_backend_collapse(c->backend, c->ptr, c->sz, c->pagesize,
+                                 c->async, &c->so_far);
+    qatomic_set(&c->finished, true);
+    return NULL;
+}
+
+static void host_memory_backend_collapse_bounded(HostMemoryBackend *backend,
+                                                 void *ptr, uint64_t sz,
+                                                 size_t pagesize, bool async)
+{
+#if defined(CONFIG_LINUX) && (defined(__x86_64__) || defined(__aarch64__))
+    HostMemoryBackendCollapse *c;
+    QemuThread thread;
+    int64_t t0;
+
+    if (!host_memory_backend_collapse_runs(backend, pagesize, async)) {
+        return;
+    }
+    c = g_new0(HostMemoryBackendCollapse, 1);
+    c->backend = backend;
+    c->ptr = ptr;
+    c->sz = sz;
+    c->pagesize = pagesize;
+    c->async = async;
+    qemu_thread_create(&thread, "mem-collapse",
+                       host_memory_backend_collapse_thread, c,
+                       QEMU_THREAD_DETACHED);
+    t0 = g_get_monotonic_time();
+    while (!qatomic_read(&c->finished)) {
+        if ((g_get_monotonic_time() - t0) / 1000 >= COLLAPSE_DEADLINE_MS) {
+            g_autofree char *name = host_memory_backend_get_name(backend);
+
+            warn_report("memory backend '%s': MADV_COLLAPSE is still running "
+                        "after %" PRId64 " ms with %" PRIu64 " of %" PRIu64
+                        " bytes on huge pages; booting on what it has",
+                        name, (int64_t)COLLAPSE_DEADLINE_MS,
+                        qatomic_read(&c->so_far), sz);
+            break;
+        }
+        g_usleep(5 * 1000);
+    }
 #endif
 }
 
@@ -486,7 +576,7 @@ host_memory_backend_memory_complete(UserCreatable *uc, Error **errp)
                                                 async, errp)) {
         return;
     }
-    host_memory_backend_collapse(backend, ptr, sz, pagesize, async);
+    host_memory_backend_collapse_bounded(backend, ptr, sz, pagesize, async);
 }
 
 static bool
