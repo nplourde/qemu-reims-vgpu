@@ -375,9 +375,13 @@ bool reims_wlan_ap_input(struct ReimsWlanPCIState *s,
  */
 static bool reims_wlan_ap_can_receive(NetClientState *nc)
 {
-    struct ReimsWlanPCIState *s = qemu_get_nic_opaque(nc);
-
-    return s->ap.associated && nc->peer != NULL;
+    /* Never gate this on the association: a peer that gets 0 back from
+     * qemu_send_packet_async() stops reading its source (tap_read_poll(false)
+     * in tap_send()), and nothing re-enables a direct NIC<->netdev pair's
+     * read handler afterwards. One broadcast that arrives before the guest
+     * joins would silence the uplink for the whole run. Frames of a BSS
+     * that is not associated are dropped in reims_wlan_ap_receive(). */
+    return nc->peer != NULL;
 }
 
 static ssize_t reims_wlan_ap_receive(NetClientState *nc, const uint8_t *buf,
