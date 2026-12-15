@@ -63,7 +63,26 @@ static void ap_sta(const ReimsWlanPCIState *s, uint8_t out[6])
 {
     static const uint8_t zero[6] = { 0 };
 
+    if (s->ap.sta_valid) {
+        memcpy(out, s->ap.sta, 6);        /* what its own frames say */
+        return;
+    }
     memcpy(out, memcmp(s->mac, zero, 6) ? s->mac : s->conf.macaddr.a, 6);
+}
+
+/* A frame that introduced its sender. The join itself announces the
+ * management address macOS masks per process, but that one is soon
+ * corrected by the station's first ToDS data frame, whose addr2 is the
+ * address that actually answers to bridged traffic; those frames are
+ * already bssid-filtered, so a second station on the radio (AWDL)
+ * cannot get the bridge to aim at it. The guest randomizes its address
+ * across boots, so this is the only way to know it. */
+static void ap_learn(struct ReimsWlanPCIState *s, const uint8_t *frame)
+{
+    if (!s->ap.sta_valid || memcmp(s->ap.sta, frame + 10, 6) != 0) {
+        memcpy(s->ap.sta, frame + 10, 6);
+        s->ap.sta_valid = true;
+    }
 }
 
 static bool is_broadcast(const uint8_t *addr)
@@ -183,12 +202,23 @@ static void ap_auth_resp(struct ReimsWlanPCIState *s, const uint8_t *da)
 
 static void ap_assoc_resp(struct ReimsWlanPCIState *s, const uint8_t *da)
 {
-    uint8_t body[6];
+    /*
+     * capability, status, AID, then the supported-rates element: the core's
+     * assoc-response parser treats a missing rates IE as fatal and never
+     * reaches S_RUN, so airportd sits until it aborts the join.
+     */
+    uint8_t body[6 + 2 + sizeof(ap_rates)];
+    size_t n = 0;
 
     stw_le_p(body, 0x0001);               /* capability: ESS */
     stw_le_p(body + 2, 0);                /* status: success */
     stw_le_p(body + 4, 0x8001);           /* AID 1, associated */
-    ap_send(s, FC_ASSOC_RESP, da, body, sizeof body);
+    n = 6;
+    body[n++] = 0x01;                     /* Element ID: supported rates */
+    body[n++] = sizeof(ap_rates);
+    memcpy(body + n, ap_rates, sizeof(ap_rates));
+    n += sizeof(ap_rates);
+    ap_send(s, FC_ASSOC_RESP, da, body, n);
 }
 
 /* Is the SSID element at the frame's body offset ours (or a wildcard)? */
@@ -262,6 +292,9 @@ bool reims_wlan_ap_input(struct ReimsWlanPCIState *s,
     if (len < HDR_MGMT) {
         return false;
     }
+    if (getenv("REIMS_WLAN_AP_QUIET")) {
+        return true;                      /* isolation: hear, but never answer */
+    }
     fc0 = frame[0];
     fc1 = frame[1];
 
@@ -276,6 +309,7 @@ bool reims_wlan_ap_input(struct ReimsWlanPCIState *s,
             return false;                 /* someone else's SSID: the air */
         case FC_AUTH:
             if (for_us(s, frame)) {
+                ap_learn(s, frame);
                 trace_reims_wlan_ap_auth();
                 ap_auth_resp(s, frame + 10);
                 return true;
@@ -284,7 +318,11 @@ bool reims_wlan_ap_input(struct ReimsWlanPCIState *s,
         case FC_ASSOC_REQ:
             if (for_us(s, frame) &&
                 ssid_matches(frame, len, HDR_MGMT + 4, false)) {
+                if (getenv("REIMS_WLAN_AP_NOASSOC")) {
+                    return true;          /* isolation: stall the join at S_AUTH */
+                }
                 s->ap.associated = true;
+                ap_learn(s, frame);
                 trace_reims_wlan_ap_assoc();
                 ap_assoc_resp(s, frame + 10);
                 return true;
@@ -317,6 +355,11 @@ bool reims_wlan_ap_input(struct ReimsWlanPCIState *s,
             s->stat_drop++;               /* data before joining: gone */
             return true;
         }
+        /* The join's own address is the masked management one; the address
+         * that answers to bridged data is the one in these frames, and
+         * only our BSS sees this far - AWDL's chatter is filtered by the
+         * bssid match above. */
+        ap_learn(s, frame);
         ap_bridge(s, frame, len, body);
         return true;
     }
@@ -345,6 +388,10 @@ static ssize_t reims_wlan_ap_receive(NetClientState *nc, const uint8_t *buf,
     if (size < 14 || size > 1518) {
         s->stat_drop++;
         return size;                      /* not Ethernet: drop it */
+    }
+    if (getenv("REIMS_WLAN_NO_BRIDGE_RX")) {
+        s->stat_drop++;                   /* isolation experiment */
+        return size;
     }
     if (!s->ap.associated) {
         s->stat_drop++;
@@ -414,7 +461,8 @@ static void reims_wlan_ap_beacon(void *opaque)
 {
     struct ReimsWlanPCIState *s = opaque;
 
-    if ((s->control & REIMS_WLAN_CTRL_ENABLE) && s->rx.count) {
+    if ((s->control & REIMS_WLAN_CTRL_ENABLE) && s->rx.count &&
+        !getenv("REIMS_WLAN_AP_SILENT")) {
         ap_beacon_frame(s);
     }
     timer_mod(s->ap.beacon,
@@ -440,6 +488,7 @@ void reims_wlan_ap_stop(struct ReimsWlanPCIState *s)
 void reims_wlan_ap_reset(struct ReimsWlanPCIState *s)
 {
     s->ap.associated = false;
+    s->ap.sta_valid = false;
     s->ap.seq = 0;
     s->ap.tspec = 0;
 }
