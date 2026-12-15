@@ -555,6 +555,8 @@ reims_wlan_pci_rx_frame(uint32_t len, uint32_t producer) "rx frame %u bytes, pro
 reims_wlan_pci_tx_frame(uint32_t len, uint32_t producer, uint32_t consumer) "tx frame %u bytes, producer %u consumer %u"
 reims_wlan_pci_drop(const char *why) "drop: %s"
 reims_wlan_pci_mmio_write(uint64_t addr, uint64_t val, uint32_t size) "reg 0x%" PRIx64 " = 0x%" PRIx64 " (%u)"
+reims_wlan_pci_channel_rejected(uint64_t val) "channel request %" PRIu64 " is no channel: ignored"
+reims_wlan_pci_channel_deferred(uint32_t chan) "channel %u waits for the retune gap"
 reims_wlan_ap_probe(void) "probe request for us"
 reims_wlan_ap_auth(void) "authentication"
 reims_wlan_ap_assoc(void) "association"

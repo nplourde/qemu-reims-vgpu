@@ -56,6 +56,9 @@ void reims_wlan_ap_net_exit(struct ReimsWlanPCIState *s);
 void reims_wlan_ap_start(struct ReimsWlanPCIState *s);
 void reims_wlan_ap_stop(struct ReimsWlanPCIState *s);
 
+/* The VM stopped or runs again: the beacon pauses with it. */
+void reims_wlan_ap_run(struct ReimsWlanPCIState *s, bool running);
+
 /* The guest's RX ring, from the AP's side. In reims-wlan-pci.c. */
 void reims_wlan_ap_deliver(struct ReimsWlanPCIState *s,
                            const uint8_t *frame, size_t len);
