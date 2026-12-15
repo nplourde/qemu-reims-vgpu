@@ -34,6 +34,11 @@ typedef struct ReimsWlanAP {
     uint16_t seq;           /* the sequence of what the AP transmits */
     uint64_t tspec;         /* the beacons' timestamp, counting up */
     QEMUTimer *beacon;
+    uint8_t sta[6];         /* the station as it has introduced itself: its
+                             * addr2, which is the only MAC that ever sees
+                             * the bridged frames; the guest randomizes its
+                             * address across boots, so no config knows it */
+    bool sta_valid;
 } ReimsWlanAP;
 
 /* A frame the guest transmitted. Returns true when the frame belonged to
