@@ -28,11 +28,8 @@
  *   - After map_and_slide_2 succeeds, dyld issues a final check_np to obtain
  *     the real mapping's address.
  *
- * What is here is the state machine and the placeholder. The filling - 536,
- * the slide info v3/v5 chains at vm_shared_region.c:3347 and :3576, the auth
- * remap - is the next rung of phase 2; until it exists every check answers
- * ENOMEM, which is exactly what an empty region answers, and dyld's attempt
- * to fill the region arrives at the dispatch as unix 536 refused by name.
+ * Installation is synchronous. The guest is stopped in the syscall until
+ * all mappings have their final protections or the placeholder is restored.
  *
  * One process per emulator means one region, so the state is a file-scope
  * struct; XNU keys its region queue by (root_dir, cpu, subtype, 64bit, page
@@ -50,6 +47,7 @@
 #include "user/mmap.h"
 #include "bsd/shared_region.h"
 #include "bsd/file.h"
+#include "helper-a64.h"
 
 /* osfmk/mach/shared_region.h:90-91 and osfmk/mach/dyld_pager.h:77. */
 #define DARWIN_SHARED_REGION_BASE_ARM64 0x180000000ULL
@@ -60,8 +58,8 @@
 
 static struct {
     bool present;    /* a region was entered at exec, as vm_shared_region_set does */
-    bool configured; /* map_and_slide_2 has populated it; nothing can yet */
-    uint64_t first_mapping; /* absolute address of the first file mapping, none yet */
+    bool configured;
+    uint64_t first_mapping;
 } sr = {
     .present = false,
     .configured = false,
@@ -133,7 +131,15 @@ darwin_shared_region_check(uint64_t *start)
         return TARGET_ENOMEM;
     }
 
-    *start = sr.first_mapping;
+    if (!page_check_range((uintptr_t)start, sizeof(*start),
+                          PAGE_VALID | PAGE_WRITE)) {
+        return TARGET_EFAULT;
+    }
+    stq_le_p(g2h_untagged((uintptr_t)start), sr.first_mapping);
+    if (loader_trace) {
+        info_report("shared_region_check_np: returned %#" PRIx64,
+                    sr.first_mapping);
+    }
     return 0;
 }
 
@@ -162,33 +168,58 @@ darwin_shared_region_trace(void)
 typedef struct RegionMap {
     uint64_t address, size, offset, slide_size, slide_address;
     uint32_t maximum, initial;
+    int fd;
 } RegionMap;
 
 typedef struct SlideCounts {
     uint64_t pages, chains, pointers, authenticated;
 } SlideCounts;
 
-/* vm_shared_region_slide_page_v5: a page start is a byte offset, but
- * the next field counts eight-byte words. Walk without rewriting. */
-static int check_chains(int fd, const RegionMap *data, const uint8_t *starts,
-                        SlideCounts *counts)
+/* XNU vm_shared_region_slide_page_v5. Address diversity uses the final
+ * guest slot address in the low 48 bits and the discriminator above it. */
+static uint64_t rebase_v5(CPUARMState *env, uint64_t word, uint64_t slot,
+                          uint64_t slide)
 {
-    g_autofree uint8_t *page = g_malloc(TARGET_PAGE_SIZE);
+    uint64_t ptr = DARWIN_SHARED_REGION_BASE_ARM64 + slide +
+                   (word & 0x3ffffffffULL);
+    uint64_t modifier = (word >> 34) & 0xffff;
+
+    if (!(word >> 63)) {
+        return ptr | ((word >> 34) & 0xff) << 56;
+    }
+    if (word & (1ULL << 50)) {
+        modifier = (modifier << 48) | (slot & 0xffffffffffffULL);
+    }
+    return (word & (1ULL << 51)) ? helper_pacda(env, ptr, modifier)
+                                 : helper_pacia(env, ptr, modifier);
+}
+
+/* vm_shared_region_slide_page_v5: a page start is a byte offset, but
+ * the next field counts eight-byte words. Only the installation pass writes. */
+static int walk_chains(int fd, const RegionMap *data, const uint8_t *starts,
+                       SlideCounts *counts, CPUARMState *env, uint64_t slide)
+{
+    g_autofree uint8_t *scratch = env ? NULL : g_malloc(TARGET_PAGE_SIZE);
 
     for (uint64_t i = 0; i < data->size / TARGET_PAGE_SIZE; i++) {
         unsigned pos = lduw_le_p(starts + i * 2);
         unsigned step;
         int ret;
 
+        uint64_t address = data->address + slide + i * TARGET_PAGE_SIZE;
+        uint8_t *page = env ? g2h_untagged(address) : scratch;
+
         counts->pages++;
         if (pos == UINT16_MAX) {
             continue;
         }
         counts->chains++;
-        ret = darwin_cache_metadata(fd, data->offset + i * TARGET_PAGE_SIZE,
-                                    page, TARGET_PAGE_SIZE);
-        if (ret) {
-            return ret;
+        if (!env) {
+            ret = darwin_cache_metadata(fd, data->offset + i * TARGET_PAGE_SIZE,
+                                        page, TARGET_PAGE_SIZE);
+            if (ret) {
+                return ret;
+            }
         }
         do {
             uint64_t word;
@@ -200,6 +231,9 @@ static int check_chains(int fd, const RegionMap *data, const uint8_t *starts,
             counts->pointers++;
             counts->authenticated += word >> 63;
             step = ((word >> 52) & 0x7ff) * 8;
+            if (env) {
+                stq_le_p(page + pos, rebase_v5(env, word, address + pos, slide));
+            }
             pos += step;
         } while (step);
     }
@@ -224,7 +258,7 @@ static int check_slide(int fd, const RegionMap *maps, unsigned count,
         uint64_t delta = data->slide_address - m->address;
         int ret;
 
-        if (delta >= m->size || data->slide_size > m->size - delta) {
+        if (m->slide_size || delta >= m->size || data->slide_size > m->size - delta) {
             continue;
         }
         if (m->offset + delta != file_offset) {
@@ -240,7 +274,7 @@ static int check_slide(int fd, const RegionMap *maps, unsigned count,
             ldq_le_p(header + 16) != DARWIN_SHARED_REGION_BASE_ARM64) {
             return -TARGET_EBADMACHO;
         }
-        return check_chains(fd, data, header + 24, counts);
+        return walk_chains(fd, data, header + 24, counts, NULL, 0);
     }
     return -TARGET_EINVAL;
 }
@@ -302,8 +336,83 @@ static int check_cache_maps(int fd, const uint8_t *header,
     return 0;
 }
 
-int darwin_region_request(uint32_t nf, uint64_t files, uint32_t nm,
-                          uint64_t maps)
+/* The single guest thread cannot observe partially populated mappings.
+ * Keep gaps reserved and restore the original state on any failed step. */
+static int install_region(CPUARMState *env, const RegionMap *plan, unsigned nm,
+                          uint64_t slide)
+{
+    SlideCounts applied = { 0 };
+    unsigned staged = 0;
+    int ret;
+
+    for (unsigned i = 0; i < nm; i++) {
+        const RegionMap *m = &plan[i];
+        uint64_t addr = m->address + slide;
+        uint8_t *dst = g2h_untagged(addr);
+
+        if (!page_check_range(addr, m->size, PAGE_VALID)) {
+            ret = -TARGET_EFAULT;
+            goto rollback;
+        }
+        ret = target_mprotect(addr, m->size, PROT_READ | PROT_WRITE);
+        if (ret) {
+            goto rollback;
+        }
+        staged++;
+        if (m->fd == -1) {
+            memmove(dst, g2h_untagged(m->offset), m->size);
+        } else {
+            ret = darwin_cache_metadata(m->fd, m->offset, dst, m->size);
+            if (ret) {
+                goto rollback;
+            }
+        }
+    }
+    for (unsigned i = 0; i < nm; i++) {
+        const RegionMap *m = &plan[i];
+
+        if (m->slide_size) {
+            const uint8_t *starts = g2h_untagged(m->slide_address + slide + 24);
+
+            ret = walk_chains(m->fd, m, starts, &applied, env, slide);
+            if (ret) {
+                goto rollback;
+            }
+        }
+    }
+    for (unsigned i = 0; i < nm; i++) {
+        const RegionMap *m = &plan[i];
+
+        ret = target_mprotect(m->address + slide, m->size, m->initial & 7);
+        if (ret) {
+            goto rollback;
+        }
+    }
+    darwin_remember_cache(plan[0].fd);
+    sr.first_mapping = plan[0].address + slide;
+    sr.configured = true;
+    if (loader_trace) {
+        info_report("region installed: %u mappings, slide %#" PRIx64
+                    ", %" PRIu64 " rebased, %" PRIu64 " authenticated",
+                    nm, slide, applied.pointers, applied.authenticated);
+    }
+    return 0;
+
+rollback:
+    while (staged) {
+        const RegionMap *m = &plan[--staged];
+
+        if (target_mmap(m->address + slide, m->size, PROT_NONE,
+                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) < 0) {
+            error_report("cannot restore Darwin shared-region placeholder");
+            exit(1);
+        }
+    }
+    return ret;
+}
+
+int darwin_region_request(CPUARMState *env, uint32_t nf, uint64_t files,
+                          uint32_t nm, uint64_t maps)
 {
     g_autofree RegionMap *plan = NULL;
     g_autofree uint8_t *sub = NULL;
@@ -372,6 +481,9 @@ int darwin_region_request(uint32_t nf, uint64_t files, uint32_t nm,
         if (!count || count > nm - next) {
             return -TARGET_EINVAL;
         }
+        for (unsigned j = 0; j < count; j++) {
+            m[j].fd = fd;
+        }
         next += count;
         if (i == nf - 1) {
             /* fd -1 copies the dynamic configuration from guest memory.
@@ -381,6 +493,11 @@ int darwin_region_request(uint32_t nf, uint64_t files, uint32_t nm,
                 m->size != ldq_le_p(main + 504) || m->size != TARGET_PAGE_SIZE ||
                 m->maximum != PROT_READ || m->initial != PROT_READ ||
                 m->slide_size || m->slide_address) {
+                return -TARGET_EINVAL;
+            }
+            if (m->offset >= DARWIN_SHARED_REGION_BASE_ARM64 &&
+                m->offset - DARWIN_SHARED_REGION_BASE_ARM64 <
+                DARWIN_SHARED_REGION_SIZE_ARM64) {
                 return -TARGET_EINVAL;
             }
             if (!page_check_range(m->offset, m->size, PAGE_VALID | PAGE_READ)) {
@@ -413,5 +530,8 @@ int darwin_region_request(uint32_t nf, uint64_t files, uint32_t nm,
                     "%u v5 slide tables, one guest page at %#" PRIx64,
                     nf - 1, nm - 1, slides, plan[nm - 1].address);
     }
-    return 0;
+    /* Exercise nonzero slides reproducibly, like the executable loader. */
+    uint64_t slide = ldl_le_p(first + 8) > TARGET_PAGE_SIZE ? TARGET_PAGE_SIZE : 0;
+
+    return install_region(env, plan, nm, slide);
 }

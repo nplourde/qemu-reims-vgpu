@@ -36,6 +36,8 @@
 #define DARWIN_SYS_pread 153
 #define DARWIN_SYS_mmap 197
 #define DARWIN_SYS_munmap 73
+#define DARWIN_SYS_mprotect 74
+#define DARWIN_SYS_csops 169
 #define DARWIN_SYS_fsgetpath 427
 #define DARWIN_SYS_close 6
 #define DARWIN_SYS_dup 41
@@ -181,6 +183,35 @@ static void unix_syscall(CPUARMState *env, int32_t number)
         unix_result(env, "openat", darwin_openat(env->xregs[0], env->xregs[1],
                                                  env->xregs[2]));
         return;
+    case DARWIN_SYS_csops:
+        if (loader_trace) {
+            info_report("csops: pid %d operation %u size %" PRIu64,
+                        (int32_t)env->xregs[0], (uint32_t)env->xregs[1],
+                        env->xregs[3]);
+        }
+        break;
+    case DARWIN_SYS_mprotect: {
+        abi_ulong start = env->xregs[0];
+        abi_ulong len = TARGET_PAGE_ALIGN(env->xregs[1]);
+        uint32_t prot = env->xregs[2];
+        int ret;
+
+        if (loader_trace) {
+            info_report("mprotect: %#" PRIx64 " size %#" PRIx64 " prot %#x",
+                        (uint64_t)start, (uint64_t)len, prot);
+        }
+        if ((start & ~TARGET_PAGE_MASK) || (prot & ~7) ||
+            (!len && env->xregs[1])) {
+            ret = -TARGET_EINVAL;
+        } else if (len && (!guest_range_valid_untagged(start, len) ||
+                           !page_check_range(start, len, PAGE_VALID))) {
+            ret = -TARGET_ENOMEM;
+        } else {
+            ret = target_mprotect(start, len, prot);
+        }
+        unix_result(env, "mprotect", ret);
+        return;
+    }
     case DARWIN_SYS_munmap: {
         abi_ulong start = env->xregs[0];
         abi_ulong len = TARGET_PAGE_ALIGN(env->xregs[1]);
@@ -328,13 +359,10 @@ static void unix_syscall(CPUARMState *env, int32_t number)
             unix_result(env, "shared_region_map_and_slide_2_np", 0);
             return;
         }
-        ret = darwin_region_request(env->xregs[0], env->xregs[1],
+        ret = darwin_region_request(env, env->xregs[0], env->xregs[1],
                                     env->xregs[2], env->xregs[3]);
-        if (ret) {
-            unix_result(env, "shared_region_map_and_slide_2_np", ret);
-            return;
-        }
-        break; /* Retain the named refusal until the region can be populated. */
+        unix_result(env, "shared_region_map_and_slide_2_np", ret);
+        return;
     }
 
     case DARWIN_SYS_shared_region_check_np: {

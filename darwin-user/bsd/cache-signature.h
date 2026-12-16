@@ -5,7 +5,7 @@
 int darwin_verify_cache(int fd, uint64_t offset, uint64_t size,
                         GBytes **header, GBytes **hashes);
 
-/* Recheck the complete pages containing a metadata range. */
+/* Recheck the complete pages covering a requested file range. */
 int darwin_cache_read(int fd, GBytes *hashes, uint64_t off, void *out, size_t len);
 
 #endif

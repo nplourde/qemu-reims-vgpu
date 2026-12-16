@@ -308,23 +308,48 @@ int darwin_getpath(uint32_t slot, abi_ulong out)
     return 0;
 }
 
+/* Keep the main cache identity for fsgetpath after dyld closes its
+ * descriptors. The extracted seed view is read-only for this process. */
+static struct {
+    uint32_t dev;
+    uint64_t ino;
+    char *path;
+} mapped_cache;
+
+void darwin_remember_cache(uint32_t slot)
+{
+    struct stat st;
+    char *path;
+
+    if (darwin_cache_header(slot) &&
+        fstat(guest_files[slot] - 1, &st) == 0 && !guest_path(slot, &path)) {
+        g_free(mapped_cache.path);
+        mapped_cache.dev = st.st_dev;
+        mapped_cache.ino = st.st_ino;
+        mapped_cache.path = path;
+    }
+}
+
 /* XNU vfs_syscalls.c:fsgetpath_extended uses fsid.val[0] and returns
- * the length including the NUL. The seed view tracks open objects only. */
+ * the length including the NUL. */
 int darwin_fsgetpath(abi_ulong out, abi_ulong size, abi_ulong fsid, uint64_t ino)
 {
     uint32_t dev;
+    g_autofree char *path = NULL;
+    size_t len;
 
     if (!page_check_range(fsid, 8, PAGE_VALID | PAGE_READ)) {
         return -TARGET_EFAULT;
     }
-    if (!size || size > 8192) { /* MAXLONGPATHLEN */
+    if (!size || size > 8192) {
         return -TARGET_EINVAL;
     }
     dev = ldl_le_p(g2h_untagged(fsid));
-    for (unsigned slot = 3; slot < ARRAY_SIZE(guest_files); slot++) {
-        g_autofree char *path = NULL;
+    if (mapped_cache.dev == dev && mapped_cache.ino == ino) {
+        path = g_strdup(mapped_cache.path);
+    }
+    for (unsigned slot = 3; !path && slot < ARRAY_SIZE(guest_files); slot++) {
         struct stat st;
-        size_t len;
         int err;
 
         if (!guest_files[slot] || fstat(guest_files[slot] - 1, &st) < 0 ||
@@ -335,20 +360,22 @@ int darwin_fsgetpath(abi_ulong out, abi_ulong size, abi_ulong fsid, uint64_t ino
         if (err) {
             return err;
         }
-        len = strlen(path) + 1;
-        if (len > size) {
-            return -TARGET_ENOSPC;
-        }
-        if (!page_check_range(out, len, PAGE_VALID | PAGE_WRITE)) {
-            return -TARGET_EFAULT;
-        }
-        memcpy(g2h_untagged(out), path, len);
-        if (loader_trace) {
-            info_report("fsgetpath: %s", path);
-        }
-        return len;
     }
-    return -TARGET_ENOENT;
+    if (!path) {
+        return -TARGET_ENOENT;
+    }
+    len = strlen(path) + 1;
+    if (len > size) {
+        return -TARGET_ENOSPC;
+    }
+    if (!page_check_range(out, len, PAGE_VALID | PAGE_WRITE)) {
+        return -TARGET_EFAULT;
+    }
+    memcpy(g2h_untagged(out), path, len);
+    if (loader_trace) {
+        info_report("fsgetpath: %s", path);
+    }
+    return len;
 }
 
 /* XNU bsd/kern/kern_descrip.c copies in three 64-bit fields, then

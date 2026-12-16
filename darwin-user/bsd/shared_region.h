@@ -9,7 +9,7 @@
 #ifndef DARWIN_USER_BSD_SHARED_REGION_H
 #define DARWIN_USER_BSD_SHARED_REGION_H
 
-#include <stdint.h>
+#include "cpu.h"
 
 /* Reserve the region's placeholder, vm_shared_region_enter's half that maps
  * something (osfmk/vm/vm_shared_region.c:2532). Returns 0, or -1 with
@@ -24,9 +24,8 @@ int darwin_shared_region_check(uint64_t *start);
 /* One line under -loader-trace. */
 void darwin_shared_region_trace(void);
 
-/* Return zero for a validated request, negative Darwin errno otherwise.
- * This step does not install mappings or mark the region configured. */
-int darwin_region_request(uint32_t nf, uint64_t files, uint32_t nm,
-                          uint64_t maps);
+/* Validate and install the complete region, or return negative Darwin errno. */
+int darwin_region_request(CPUARMState *env, uint32_t nf, uint64_t files,
+                          uint32_t nm, uint64_t maps);
 
 #endif

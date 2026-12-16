@@ -15,6 +15,7 @@ int darwin_fstatat64(int32_t dir, abi_ulong addr, abi_ulong out, uint32_t flags)
 int darwin_addfilesigs_return(uint32_t slot, abi_ulong arg);
 int darwin_dup(uint32_t slot);
 int darwin_close(uint32_t slot);
+void darwin_remember_cache(uint32_t slot);
 int darwin_fsgetpath(abi_ulong out, abi_ulong size, abi_ulong fsid, uint64_t ino);
 int darwin_getpath(uint32_t slot, abi_ulong out);
 
