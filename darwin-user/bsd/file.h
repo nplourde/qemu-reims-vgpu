@@ -6,6 +6,8 @@
 
 /* Return the syscall result or a negative Darwin errno. */
 #define DARWIN_AT_FDCWD (-2)
+#define DARWIN_AT_SYMLINK_NOFOLLOW 0x0020
+int darwin_access_exists(abi_ulong addr);
 int darwin_openat(int32_t dir, abi_ulong addr, uint32_t flags);
 abi_long darwin_mmap(abi_ulong addr, abi_ulong len, uint32_t prot,
                      uint32_t flags, uint32_t slot, int64_t offset);

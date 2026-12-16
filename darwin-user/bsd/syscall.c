@@ -30,15 +30,20 @@
  * SYS_exit, to a different number, and neither cares which guest it is for. */
 #define DARWIN_SYS_exit 1
 #define DARWIN_SYS_open 5
+#define DARWIN_SYS_access 33
 #define DARWIN_SYS_openat 463
 #define DARWIN_SYS_fstatat64 470
+#define DARWIN_SYS_stat64 338
 #define DARWIN_SYS_fstat64 339
+#define DARWIN_SYS_lstat64 340
 #define DARWIN_SYS_pread 153
 #define DARWIN_SYS_mmap 197
 #define DARWIN_SYS_munmap 73
 #define DARWIN_SYS_mprotect 74
 #define DARWIN_SYS_csops 169
+#define DARWIN_CS_OPS_STATUS 0
 #define DARWIN_SYS_fsgetpath 427
+#define DARWIN_SYS_map_with_linking_np 550
 #define DARWIN_SYS_close 6
 #define DARWIN_SYS_dup 41
 #define DARWIN_SYS_fcntl 92
@@ -134,6 +139,24 @@ static int sysctl_name2oid(abi_ulong name, abi_ulong len)
     return -TARGET_ENOENT;
 }
 
+/* XNU kern_proc.c:csops_internal. STATUS copies one uint32_t when
+ * the pointer is present, independent of usersize. The loader has not
+ * verified the executable or assigned it any process signing flags.
+ * The ad hoc hashes checked for the cache are separate file metadata. */
+static int csops_status(int32_t pid, abi_ulong out)
+{
+    if (pid && pid != getpid()) {
+        return -TARGET_ESRCH;
+    }
+    if (out) {
+        if (!page_check_range(out, sizeof(uint32_t), PAGE_VALID | PAGE_WRITE)) {
+            return -TARGET_EFAULT;
+        }
+        stl_le_p(g2h_untagged(out), 0);
+    }
+    return 0;
+}
+
 static void unix_syscall(CPUARMState *env, int32_t number)
 {
     switch (number) {
@@ -189,6 +212,16 @@ static void unix_syscall(CPUARMState *env, int32_t number)
                         (int32_t)env->xregs[0], (uint32_t)env->xregs[1],
                         env->xregs[3]);
         }
+        if ((uint32_t)env->xregs[1] == DARWIN_CS_OPS_STATUS) {
+            unix_result(env, "csops", csops_status(env->xregs[0], env->xregs[2]));
+            return;
+        }
+        break;
+    case DARWIN_SYS_map_with_linking_np:
+        if (loader_trace) {
+            info_report("map_with_linking_np: %u regions, %u link info bytes",
+                        (uint32_t)env->xregs[1], (uint32_t)env->xregs[3]);
+        }
         break;
     case DARWIN_SYS_mprotect: {
         abi_ulong start = env->xregs[0];
@@ -240,6 +273,25 @@ static void unix_syscall(CPUARMState *env, int32_t number)
                     darwin_fsgetpath(env->xregs[0], env->xregs[1],
                                      env->xregs[2], env->xregs[3]));
         return;
+    case DARWIN_SYS_access:
+        if ((uint32_t)env->xregs[1] == 0) { /* F_OK */
+            unix_result(env, "access", darwin_access_exists(env->xregs[0]));
+            return;
+        }
+        if (loader_trace) {
+            info_report("access: mode %#x", (uint32_t)env->xregs[1]);
+        }
+        break;
+    case DARWIN_SYS_stat64:
+    case DARWIN_SYS_lstat64: {
+        bool link = number == DARWIN_SYS_lstat64;
+
+        unix_result(env, link ? "lstat64" : "stat64",
+                    darwin_fstatat64(DARWIN_AT_FDCWD, env->xregs[0],
+                                     env->xregs[1],
+                                     link ? DARWIN_AT_SYMLINK_NOFOLLOW : 0));
+        return;
+    }
     case DARWIN_SYS_fstat64:
         unix_result(env, "fstat64", darwin_fstat64(env->xregs[0], env->xregs[1]));
         return;

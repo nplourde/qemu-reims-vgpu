@@ -248,7 +248,17 @@ int darwin_fstat64(uint32_t slot, abi_ulong out)
     return copy_stat64(guest_files[slot] - 1, out);
 }
 
-#define DARWIN_AT_SYMLINK_NOFOLLOW 0x0020
+int darwin_access_exists(abi_ulong addr)
+{
+    int fd = lookup_at(DARWIN_AT_FDCWD, addr, O_PATH, false);
+
+    if (fd < 0) {
+        return fd;
+    }
+    close(fd);
+    return 0;
+}
+
 #define DARWIN_AT_SYMLINK_NOFOLLOW_ANY 0x0800
 
 int darwin_fstatat64(int32_t dir, abi_ulong addr, abi_ulong out, uint32_t flags)
