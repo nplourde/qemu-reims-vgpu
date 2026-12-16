@@ -17,6 +17,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/units.h"
 #include "qemu/error-report.h"
 #include "qemu.h"
 #include "errno_defs.h"
@@ -157,6 +158,79 @@ static int csops_status(int32_t pid, abi_ulong out)
     return 0;
 }
 
+/* XNU mach/dyld_pager.h and bsd/vm/vm_unix.c. Validate the wire
+ * envelope only. A valid request still needs a linking pager. */
+static bool linking_envelope(abi_ulong regions, uint32_t count,
+                             abi_ulong info, uint32_t size)
+{
+    const uint8_t *r, *h;
+    uint32_t binds, nbinds, chains, len, format, segments;
+
+    if (!count || count > 5 || size <= 40 || size >= 64 * MiB ||
+        !page_check_range(regions, count * 32, PAGE_VALID | PAGE_READ) ||
+        !page_check_range(info, size, PAGE_VALID | PAGE_READ)) {
+        return false;
+    }
+    r = g2h_untagged(regions);
+    h = g2h_untagged(info);
+    format = lduw_le_p(h + 6);
+    binds = ldl_le_p(h + 8);
+    nbinds = ldl_le_p(h + 12);
+    chains = ldl_le_p(h + 16);
+    len = ldl_le_p(h + 20);
+    if (ldl_le_p(h) != 7 || lduw_le_p(h + 4) != TARGET_PAGE_SIZE ||
+        binds > size || nbinds > (size - binds) / (format == 3 ? 4 : 8) ||
+        chains > size || len < 8 || len > size - chains) {
+        return false;
+    }
+    segments = ldl_le_p(h + chains);
+    if (segments > (len - 4) / 4) {
+        return false;
+    }
+    /* dyld_chained_starts_in_segment has a 22-byte fixed prefix. */
+    for (uint32_t i = 0; i < segments; i++) {
+        uint32_t off = ldl_le_p(h + chains + 4 + i * 4);
+        const uint8_t *seg;
+        uint32_t bytes;
+
+        if (!off) {
+            continue;
+        }
+        if (off < 4 + segments * 4 || off > len || len - off < 22) {
+            return false;
+        }
+        seg = h + chains + off;
+        bytes = ldl_le_p(seg);
+        if (bytes < 22 || bytes > len - off ||
+            lduw_le_p(seg + 20) > (bytes - 22) / 2) {
+            return false;
+        }
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        const uint8_t *p = r + i * 32;
+        uint32_t prot = ldl_le_p(p + 4);
+
+        /* No execute or zero-fill. TPRO requires write. */
+        if (ldl_le_p(p) != ldl_le_p(r) || (prot & (4 | 0x10)) ||
+            ((prot & 0x200) && !(prot & 2))) {
+            return false;
+        }
+        if (loader_trace) {
+            info_report("link region %u: fd %d prot %#x offset %#" PRIx64
+                        " address %#" PRIx64 " size %#" PRIx64,
+                        i, (int32_t)ldl_le_p(p), prot, ldq_le_p(p + 8),
+                        ldq_le_p(p + 16), ldq_le_p(p + 24));
+        }
+    }
+    if (loader_trace) {
+        info_report("link header: format %u binds %u at %u chains %u at %u"
+                    " segments %u slide %#" PRIx64 " image %#" PRIx64,
+                    format, nbinds, binds, len, chains, segments,
+                    ldq_le_p(h + 24), ldq_le_p(h + 32));
+    }
+    return true;
+}
+
 static void unix_syscall(CPUARMState *env, int32_t number)
 {
     switch (number) {
@@ -219,8 +293,13 @@ static void unix_syscall(CPUARMState *env, int32_t number)
         break;
     case DARWIN_SYS_map_with_linking_np:
         if (loader_trace) {
-            info_report("map_with_linking_np: %u regions, %u link info bytes",
+            info_report("map_with_linking_np: regions %u, link info bytes %u",
                         (uint32_t)env->xregs[1], (uint32_t)env->xregs[3]);
+        }
+        if (!linking_envelope(env->xregs[0], env->xregs[1],
+                              env->xregs[2], env->xregs[3])) {
+            unix_result(env, "map_with_linking_np", -TARGET_EINVAL);
+            return;
         }
         break;
     case DARWIN_SYS_mprotect: {
