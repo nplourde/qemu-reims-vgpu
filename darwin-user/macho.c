@@ -570,7 +570,7 @@ static int map_segment(const DarwinImage *im, const DarwinSegment *sg,
             return -1;
         }
         if (!(sg->initprot & PROT_WRITE)) {
-            if (darwin_apply_prot(start + backed, TARGET_PAGE_SIZE,
+            if (target_mprotect(start + backed, TARGET_PAGE_SIZE,
                                   sg->initprot) != 0) {
                 *why = "could not put a segment's tail page back to its own "
                        "protection";

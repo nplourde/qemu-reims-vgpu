@@ -134,15 +134,29 @@ static inline TaskState *get_task_state(CPUState *cs)
  */
 extern const char *darwin_prefix;
 
+/*
+ * -loader-trace, parsed in main.c. The loader and the first rung of syscall
+ * rows report through it; a row that answers a call dyld is expected to make
+ * thousands of times (mach_vm_map is already one) traces under this flag and
+ * not beside it, so the flag has to be reachable from where the rows live.
+ */
+extern bool loader_trace;
+
 /* Signal number translation; see the tables in signal.c. */
 int host_to_target_signal(int sig);
-
-/* Re-protect a loader-mapped range; see darwin_apply_prot() in mmap.c. */
-int darwin_apply_prot(abi_ulong start, abi_ulong len, int prot);
 
 /* The end of everything mapped so far; the brk and the next image both grow
  * above it. Defined in mmap.c. */
 abi_ulong target_mmap_end(void);
+
+/*
+ * target_mmap with an alignment channel: the no-hint reservation must land
+ * on a 1 << align boundary when align is nonzero. include/user/mmap.h fixes
+ * the six-argument signature for every user target, so this lives here and
+ * mmap.c's plain target_mmap delegates to it with align 0.
+ */
+abi_long target_mmap_align(abi_ulong start, abi_ulong len, int prot,
+                           int flags, int fd, off_t offset, abi_ulong align);
 
 void target_set_brk(abi_ulong new_brk);
 void syscall_init(void);

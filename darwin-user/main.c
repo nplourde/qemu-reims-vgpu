@@ -48,6 +48,7 @@
 #include "macho.h"
 #include "stack.h"
 #include "commpage.h"
+#include "bsd/shared_region.h"
 
 /*
  * TODO: Remove these and rely only on qemu_real_host_page_size(). They are
@@ -73,8 +74,9 @@ unsigned long guest_addr_max = ~0ul;
 
 static bool opt_one_insn_per_tb;
 
-/* -loader-trace: report every segment the Mach-O loader maps. */
-static bool loader_trace;
+/* -loader-trace: report every segment the Mach-O loader maps. Extern in
+ * qemu.h: syscall rows trace under it too (mach/traps.c). */
+bool loader_trace;
 
 /*
  * Where the main executable goes.
@@ -443,9 +445,16 @@ int main(int argc, char **argv)
         int guest_applec = 0;
         int guest_argc = argc - argi;
 
-        /* The guest's argv: the program as it was named, then whatever came
-         * after it. argv[0] is the path the guest asked for, not the host file
-         * that was opened for it, which is what executable_path= reports. */
+        /* Keep argv[0] as supplied. dyld reopens executable_path in the
+         * guest namespace, so remove the sysroot at a directory boundary. */
+        g_autofree char *root = g_canonicalize_filename(darwin_prefix, NULL);
+        g_autofree char *image = g_canonicalize_filename(filename, NULL);
+        const char *exec_path = filename;
+
+        if (*darwin_prefix && g_str_has_prefix(image, root) &&
+            image[strlen(root)] == '/') {
+            exec_path = image + strlen(root);
+        }
         guest_argv = g_new(char *, guest_argc + 1);
         guest_argv[0] = (char *)filename;
         memcpy(guest_argv + 1, argv + argi + 1,
@@ -538,7 +547,23 @@ int main(int argc, char **argv)
             darwin_commpage_trace(&cp);
         }
 
-        if (darwin_stack_build(&im, guest_argv, target_environ, filename,
+        /* XNU enters the comm page and the shared region together, in that
+         * order, when the task is created (osfmk/vm/vm_map.c:14138-14140,
+         * vm_map_exec -> vm_shared_region_enter). The region is a
+         * VM_PROT_NONE placeholder at 0x180000000 until dyld
+         * configures it through shared_region_map_and_slide_2_np (unix 536,
+         * not implemented yet); darwin_shared_region_check answers the
+         * empty-region ENOMEM that tells dyld to go configure it. */
+        if (darwin_shared_region_init(&why) != 0) {
+            error_report("cannot enter the shared region for %s: %s",
+                         filename, why ? why : "no reason given");
+            exit(1);
+        }
+        if (loader_trace) {
+            darwin_shared_region_trace();
+        }
+
+        if (darwin_stack_build(&im, guest_argv, target_environ, exec_path,
                                &guest_sp, &guest_applec, &why) != 0) {
             error_report("cannot build the stack for %s: %s", filename,
                          why ? why : "no reason given");
@@ -546,7 +571,7 @@ int main(int argc, char **argv)
         }
         if (darwin_stack_check(guest_sp,
                                darwin_image_has_dylinker(&im) ? im.mh_addr : 0,
-                               guest_argv, target_environ, filename,
+                               guest_argv, target_environ, exec_path,
                                guest_applec, &why) != 0) {
             error_report("the stack written for %s does not read back: %s",
                          filename, why ? why : "no reason given");
@@ -554,7 +579,7 @@ int main(int argc, char **argv)
         }
         if (loader_trace) {
             darwin_stack_trace(guest_sp, darwin_image_has_dylinker(&im),
-                               filename);
+                               exec_path);
         }
         g_free(guest_argv);
 

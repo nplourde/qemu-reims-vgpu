@@ -30,6 +30,9 @@ darwin_user_ss.add(files(
   'commpage.c',
   'signal.c',
   'bsd/syscall.c',
+  'bsd/file.c',
+  'bsd/cache-signature.c',
+  'bsd/shared_region.c',
   'mach/traps.c',
 ))
 

@@ -45,9 +45,8 @@
 void darwin_executable_key(const char *exec_path, char *buf, size_t len)
 {
     /* kern_exec.c's EXECUTABLE_KEY: the string the third descriptor points at
-     * is not the path, it is this key with the path after it. A guest that
-     * reads argv[0] and a guest that reads the apple block therefore see the
-     * same text with different amounts of it. */
+     * is not the path, it is this key with the path after it. This path is relative to the guest root
+     * even when argv[0] includes the host sysroot. */
     g_snprintf(buf, len, "executable_path=%s", exec_path);
 }
 
@@ -213,6 +212,11 @@ int darwin_stack_build(const DarwinImage *im, char *const *argv,
 
     str_area = top - string_size;
     sp = str_area - ptr_area_size;     /* the pointer area, XNU's ptr_area */
+    /* Direct entries have no dyld prologue to align SP. Put any padding
+     * above the pointer array so argc and argv remain contiguous. */
+    if (!darwin_image_has_dylinker(im)) {
+        sp = ROUND_DOWN(sp - 8, 16) + 8;
+    }
     argc_slot = sp - 8;               /* kern_exec.c: "the location of argc" */
     p = argc_slot;
     if (darwin_image_has_dylinker(im)) {

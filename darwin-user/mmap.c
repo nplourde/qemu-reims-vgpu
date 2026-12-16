@@ -64,6 +64,7 @@ static int target_errno_from_host(int host)
     case EACCES:  return TARGET_EACCES;
     case EFAULT:  return TARGET_EFAULT;
     case EBUSY:   return TARGET_EBUSY;
+    case EEXIST:  return TARGET_EEXIST;
     case EINVAL:  return TARGET_EINVAL;
     case ETXTBSY: return TARGET_ETXTBSY;
     case EOVERFLOW: return TARGET_EOVERFLOW;
@@ -100,81 +101,90 @@ static int prot_to_page(int prot)
 
 /*
  * Find `size` bytes that the guest can use, starting at `start` (0 for the
- * default) and, when `align` is non-zero, at a 1 << align boundary. Reserving
- * with a throwaway PROT_NONE map is how this is done everywhere: it is the
- * only way to learn that a range is free without racing someone else taking
- * it, and the map that answers the question is the map the caller replaces.
+ * default) and, when `align` is non-zero, on a 1 << align boundary. The answer
+ * is reserved with a throwaway PROT_NONE map, which is how this is done
+ * everywhere: it is the only way to learn that a range is free without racing
+ * someone else taking it, and the map that answers the question is the map the
+ * caller replaces.
  *
- * Unlike the Linux and BSD targets there is no reserved_va to search here: the
- * guest's addresses *are* the host's, so the search is the host's own, with
- * the one extra rule that a candidate above DARWIN_VA_MAX is not usable by the
- * guest and so is not usable at all.
+ * The search is the page table's interval tree, not the host's allocator. A
+ * colliding hint is answered with the topmost free gap instead of the gap
+ * above it, and probing that walks in circles: measured on this host, request
+ * 0x24000 at an occupied address, release what comes back, ask just above it,
+ * and the host hands back the same released gap forever. The tree knows every
+ * mapping target_mmap installed - guest addresses are host addresses here, so
+ * its nodes are the host's own ranges - page_find_range_empty does the
+ * aligned walk itself, and MAP_FIXED_NOREPLACE reserves the answer without
+ * asking the host to place it.
+ *
+ * There is no reserved_va here: unlike the Linux and BSD targets the guest's
+ * whole address space is searched, bounded by DARWIN_VA_MAX because a mapping
+ * the guest cannot name is worse than no mapping. When nothing above the bump
+ * pointer fits, the space below it is searched too - the tree knows what is
+ * mapped there, so that pass is exact rather than optimistic.
  */
 abi_ulong mmap_find_vma(abi_ulong start, abi_ulong size, abi_ulong align)
 {
     void *ptr;
     abi_ulong addr;
-    int flags = MAP_ANONYMOUS | MAP_PRIVATE;
-    int wrapped = 0;
+    abi_ulong byte_align;
 
     if (start == 0) {
         start = mmap_next_start;
     }
     start &= qemu_host_page_mask;
     size = HOST_PAGE_ALIGN(size);
-    if (align != 0) {
-        /* Linux has no MAP_ALIGNED, and FreeBSD's mmap.c leans on its own
-         * machine/mman.h for it. The loader asks for no alignment, and the
-         * guest's mmap(), which does, is where an over-map-and-trim search
-         * belongs; until then an alignment request is refused rather than
-         * silently ignored. */
-        g_assert_not_reached();
+    if (align >= 64) {
+        return (abi_ulong)-1;
     }
+    /* The tree walks in bytes, and a reservation finer than the host's own
+     * page is one the host cannot keep; ask for no less. */
+    byte_align = MAX(align != 0 ? ((abi_ulong)1 << align) : 1,
+                     (abi_ulong)qemu_real_host_page_size());
 
-    for (addr = start;;) {
-        if (addr + size < addr || addr + size > DARWIN_VA_MAX) {
-            if (wrapped) {
-                return (abi_ulong)-1;
-            }
-            wrapped = 1;
-            addr = mmap_next_start;
-            continue;
-        }
-
-        ptr = mmap(g2h_untagged(addr), size, PROT_NONE, flags, -1, 0);
-        if (ptr == MAP_FAILED) {
-            return (abi_ulong)-1;
-        }
-        if ((uintptr_t)ptr == addr) {
-            if (addr >= mmap_next_start) {
-                mmap_next_start = addr + size;
-            }
-            if (addr < loaddr) {
-                loaddr = addr;
-            }
-            if (addr + size > hiaddr) {
-                hiaddr = addr + size;
-            }
+    byte_align = MAX(byte_align, (abi_ulong)TARGET_PAGE_SIZE);
+    mmap_lock();
+    addr = page_find_range_empty(start, MIN(DARWIN_VA_MAX, guest_addr_max),
+                                 size, byte_align);
+    if (addr == (abi_ulong)-1 && start > DARWIN_UNMAPPED_BASE) {
+        addr = page_find_range_empty(DARWIN_UNMAPPED_BASE, start - 1,
+                                     size, byte_align);
+    }
+    if (addr != (abi_ulong)-1) {
+        ptr = mmap(g2h_untagged(addr), size, PROT_NONE,
+                   MAP_ANONYMOUS | MAP_PRIVATE | MAP_FIXED_NOREPLACE, -1, 0);
+        if (ptr != MAP_FAILED) {
+            mmap_unlock();
             return addr;
         }
-        /* The host put it elsewhere; remember where the gap actually is and
-         * keep looking above what it gave back. */
-        munmap(ptr, size);
-        addr = HOST_PAGE_ALIGN((uintptr_t)ptr + size);
+        /* The tree said empty and the host says occupied: one of them is
+         * wrong about a mapping this process did not make through
+         * target_mmap. Refusing is honest; guessing would map over
+         * something. */
     }
+    mmap_unlock();
+    return (abi_ulong)-1;
 }
 
 /*
- * Map `len` bytes at `start`. The caller's `start` is honoured exactly: when
- * MAP_FIXED is absent the range was just reserved by mmap_find_vma(), so the
- * host has no reason to move it, and a mapping that landed somewhere else
- * would be a mapping the guest was never told about.
+ * Map `len` bytes at `start`, with the no-hint reservation allowed to land on
+ * a 1 << `align` boundary when align is nonzero. The caller's `start` is
+ * honoured exactly: for a non-fixed request the range was reserved by
+ * mmap_find_vma(), so the host has no reason to move it, and a mapping that
+ * landed somewhere else would be a mapping the guest was never told about.
+ *
+ * This is target_mmap() with an alignment channel. include/user/mmap.h fixes
+ * the six-argument signature for every user target, so the aligned variant
+ * lives beside it here and the plain one delegates; mach_vm_map's ANYWHERE
+ * path is the only caller so far, and the guest's own mmap() row will join it
+ * when Phase 2 lands that.
  */
-abi_long target_mmap(abi_ulong start, abi_ulong len, int prot, int flags,
-                     int fd, off_t offset)
+abi_long target_mmap_align(abi_ulong start, abi_ulong len, int prot,
+                           int flags, int fd, off_t offset, abi_ulong align)
 {
     void *ptr;
     abi_ulong addr;
+    bool reserved = !(flags & (MAP_FIXED | MAP_FIXED_NOREPLACE));
 
     if (len == 0) {
         return -TARGET_EINVAL;
@@ -193,8 +203,8 @@ abi_long target_mmap(abi_ulong start, abi_ulong len, int prot, int flags,
         return -TARGET_EINVAL;
     }
 
-    if (!(flags & MAP_FIXED)) {
-        start = mmap_find_vma(start, len, 0);
+    if (reserved) {
+        start = mmap_find_vma(start, len, align);
         if (start == (abi_ulong)-1) {
             return -TARGET_ENOMEM;
         }
@@ -203,7 +213,12 @@ abi_long target_mmap(abi_ulong start, abi_ulong len, int prot, int flags,
 
     ptr = mmap(g2h_untagged(start), len, prot, flags, fd, offset);
     if (ptr == MAP_FAILED) {
-        return -target_errno_from_host(errno);
+        int error = target_errno_from_host(errno);
+
+        if (reserved) {
+            munmap(g2h_untagged(start), len);
+        }
+        return -error;
     }
     addr = (abi_ulong)(uintptr_t)ptr;
     if (addr != start) {
@@ -211,6 +226,9 @@ abi_long target_mmap(abi_ulong start, abi_ulong len, int prot, int flags,
         return -TARGET_ENOMEM;
     }
 
+    if (reserved && addr >= mmap_next_start) {
+        mmap_next_start = addr + len;
+    }
     if (addr < loaddr) {
         loaddr = addr;
     }
@@ -223,6 +241,12 @@ abi_long target_mmap(abi_ulong start, abi_ulong len, int prot, int flags,
     mmap_unlock();
 
     return addr;
+}
+
+abi_long target_mmap(abi_ulong start, abi_ulong len, int prot, int flags,
+                     int fd, off_t offset)
+{
+    return target_mmap_align(start, len, prot, flags, fd, offset, 0);
 }
 
 int target_munmap(abi_ulong start, abi_ulong len)
@@ -253,35 +277,15 @@ int target_mprotect(abi_ulong start, abi_ulong len, int prot)
     }
     len = TARGET_PAGE_ALIGN(len);
     page_prot = prot_to_page(prot);
-    if ((prot & (PROT_READ | PROT_WRITE | PROT_EXEC)) ==
-        (PROT_READ | PROT_WRITE | PROT_EXEC)) {
-        /* Nothing to loosen, and TCG would rather not be told code is writable
-         * unless it is: see linux-user's comment on the same shortcut. */
+    if (len == 0) {
         return 0;
     }
     mmap_lock();
-    if (len != 0 && mprotect(g2h_untagged(start), len, prot) != 0) {
+    if (mprotect(g2h_untagged(start), len, prot) != 0) {
         mmap_unlock();
         return -target_errno_from_host(errno);
     }
     page_set_flags(start, start + len - 1, page_prot, PAGE_RWX);
-    mmap_unlock();
-    return 0;
-}
-
-/*
- * Change the protection of a range the *loader* mapped, as opposed to one the
- * guest asked for: same two effects, host mprotect and the page table, but the
- * caller is inside a mapping sequence and already holds no lock.
- */
-int darwin_apply_prot(abi_ulong start, abi_ulong len, int prot)
-{
-    if (mprotect(g2h_untagged(start), len, prot) != 0) {
-        return -target_errno_from_host(errno);
-    }
-    mmap_lock();
-    page_set_flags(start, start + len - 1, prot_to_page(prot) | PAGE_VALID,
-                   PAGE_RWX);
     mmap_unlock();
     return 0;
 }

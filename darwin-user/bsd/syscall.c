@@ -10,14 +10,8 @@
  * raw BSD numbers (exit is x16 = 1, read is 3), so no class bits are added
  * or stripped here.
  *
- * The table below is the census, taken from the top: right now it is one row.
- * That is not the shape of phase 1b's failure -- phase 1b's gate is a program
- * whose only trap is exit -- but the refusal of every other number has to say
- * which number was refused, because "unimplemented" without a number sends
- * whoever reads it to the wrong call. Where a call returns, it will return
- * through the carry flag: CF set means x0 is an errno (FINDINGS 76; bsd-user's
- * aarch64 handler uses the same convention). Until a call exists that can
- * return, nothing here needs to write it.
+ * Unix calls return the result in x0 with carry clear, or Darwin errno
+ * with carry set. Unimplemented calls still report their number and PC.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -27,15 +21,33 @@
 #include "qemu.h"
 #include "errno_defs.h"
 #include "bsd/syscall.h"
+#include "bsd/file.h"
+#include "bsd/shared_region.h"
 #include "mach/traps.h"
 
 /* bsd/kern/syscalls.master, BSD domain: 1 { void exit(int rval) }. Named
  * with the DARWIN_ prefix because the host's own <syscall.h> also defines
  * SYS_exit, to a different number, and neither cares which guest it is for. */
 #define DARWIN_SYS_exit 1
+#define DARWIN_SYS_open 5
+#define DARWIN_SYS_openat 463
+#define DARWIN_SYS_fstatat64 470
+#define DARWIN_SYS_fstat64 339
+#define DARWIN_SYS_pread 153
+#define DARWIN_SYS_mmap 197
+#define DARWIN_SYS_munmap 73
+#define DARWIN_SYS_fsgetpath 427
+#define DARWIN_SYS_close 6
+#define DARWIN_SYS_dup 41
+#define DARWIN_SYS_fcntl 92
+#define DARWIN_F_GETPATH 50
+#define DARWIN_F_ADDFILESIGS_RETURN 97
 
 /* bsd/kern/syscalls.master:372 { uint64_t thread_selfid (void) } */
 #define DARWIN_SYS_thread_selfid 372
+#define DARWIN_SYS_sysctl 202
+#define DARWIN_SYS_mac_syscall 381
+#define DARWIN_MAC_MAX_POLICY_NAME 32
 
 /* bsd/kern/syscalls.master:38 { int sys_crossarch_trap(uint32_t name) } */
 #define DARWIN_SYS_crossarch_trap 38
@@ -46,6 +58,19 @@
 #define DARWIN_SYS_csrctl          483
 #define CSR_SYSCALL_CHECK          0
 #define CSR_SYSCALL_GET_ACTIVE_CONFIG 1
+
+/* bsd/kern/syscalls.master:445 { int shared_region_check_np(uint64_t
+ * *start_address) }, NO_SYSCALL_STUB; the contract is vm_unix.c:998 and the
+ * state machine it reads lives in bsd/shared_region.c. */
+#define DARWIN_SYS_shared_region_check_np 294
+#define DARWIN_SYS_shared_region_map_and_slide_2_np 536
+
+/* bsd/kern/syscalls.master:65 { int getpid(void) }, :69 { int getuid(void)
+ * }, :70 { int geteuid(void) }. The identity reads dyld's startup reaches
+ * for; the writes beside them (setuid at :68) stay refused. */
+#define DARWIN_SYS_getpid  20
+#define DARWIN_SYS_getuid  24
+#define DARWIN_SYS_geteuid 25
 
 /* bsd/sys/crossarch.h:39-40: the one namespace, and the range check. */
 #define DARWIN_CROSSARCH_ROSETTA            0
@@ -64,9 +89,156 @@
 #define MACH_ARM_TRAP_ABSTIME    (-3)
 #define MACH_ARM_TRAP_CONTTIME   (-4)
 
+int darwin_copyinstr(abi_ulong addr, char *buf, size_t limit)
+{
+    for (size_t i = 0; i < limit; i++) {
+        if (!page_check_range(addr + i, 1, PAGE_VALID | PAGE_READ)) {
+            return TARGET_EFAULT;
+        }
+        buf[i] = *(const char *)g2h_untagged(addr + i);
+        if (!buf[i]) {
+            return 0;
+        }
+    }
+    return TARGET_ENAMETOOLONG;
+}
+
+static void unix_result(CPUARMState *env, const char *call, abi_long result)
+{
+    env->CF = result < 0;
+    env->xregs[0] = result < 0 ? -result : result;
+    if (loader_trace) {
+        info_report("%s: result %" PRId64, call, (int64_t)result);
+    }
+}
+
+/* XNU bsd/kern/kern_newsysctl.c:1193. newlen counts bytes, and the
+ * name need not have a trailing NUL. No guest OIDs are registered yet. */
+static int sysctl_name2oid(abi_ulong name, abi_ulong len)
+{
+    if (!len) {
+        return -TARGET_ENOENT;
+    }
+    if (len >= DARWIN_MAXPATHLEN) {
+        return -TARGET_ENAMETOOLONG;
+    }
+    if (!page_check_range(name, len, PAGE_VALID | PAGE_READ)) {
+        return -TARGET_EFAULT;
+    }
+    if (loader_trace) {
+        info_report("sysctl: name2oid %.*s", (int)len,
+                    (const char *)g2h_untagged(name));
+    }
+    return -TARGET_ENOENT;
+}
+
 static void unix_syscall(CPUARMState *env, int32_t number)
 {
     switch (number) {
+    case DARWIN_SYS_sysctl: {
+        abi_ulong mib = env->xregs[0];
+        uint32_t count = env->xregs[1];
+        const uint8_t *oid;
+
+        if (count < 2 || count > 12) { /* CTL_MAXNAME */
+            unix_result(env, "sysctl", -TARGET_EINVAL);
+            return;
+        }
+        if (!page_check_range(mib, count * 4, PAGE_VALID | PAGE_READ)) {
+            unix_result(env, "sysctl", -TARGET_EFAULT);
+            return;
+        }
+        oid = g2h_untagged(mib);
+        if (count == 2 && ldl_le_p(oid) == 0 && ldl_le_p(oid + 4) == 3) {
+            unix_result(env, "sysctl", sysctl_name2oid(env->xregs[4],
+                                                       env->xregs[5]));
+            return;
+        }
+        if (loader_trace) {
+            info_report("sysctl: MIB %u.%u (%u components)",
+                        ldl_le_p(oid), ldl_le_p(oid + 4), count);
+        }
+        break;
+    }
+    case DARWIN_SYS_mac_syscall: {
+        char policy[DARWIN_MAC_MAX_POLICY_NAME];
+        int err = darwin_copyinstr(env->xregs[0], policy, sizeof(policy));
+
+        /* XNU security/mac_base.c:1564. No policy modules are registered
+         * here, so no handler owns the opaque third argument. */
+        if (!err && loader_trace) {
+            info_report("__mac_syscall: policy %s call %d", policy,
+                        (int32_t)env->xregs[1]);
+        }
+        unix_result(env, "__mac_syscall", err ? -err : -TARGET_ENOPOLICY);
+        return;
+    }
+    case DARWIN_SYS_open:
+        unix_result(env, "open", darwin_openat(DARWIN_AT_FDCWD,
+                                               env->xregs[0], env->xregs[1]));
+        return;
+    case DARWIN_SYS_openat:
+        unix_result(env, "openat", darwin_openat(env->xregs[0], env->xregs[1],
+                                                 env->xregs[2]));
+        return;
+    case DARWIN_SYS_munmap: {
+        abi_ulong start = env->xregs[0];
+        abi_ulong len = TARGET_PAGE_ALIGN(env->xregs[1]);
+
+        if (!len || (start & ~TARGET_PAGE_MASK) ||
+            !guest_range_valid_untagged(start, len) ||
+            !page_check_range(start, len, PAGE_VALID)) {
+            unix_result(env, "munmap", -TARGET_EINVAL);
+            return;
+        }
+        unix_result(env, "munmap", target_munmap(start, len));
+        return;
+    }
+    case DARWIN_SYS_mmap:
+        unix_result(env, "mmap",
+                    darwin_mmap(env->xregs[0], env->xregs[1], env->xregs[2],
+                                env->xregs[3], env->xregs[4], env->xregs[5]));
+        return;
+    case DARWIN_SYS_pread:
+        unix_result(env, "pread",
+                    darwin_pread(env->xregs[0], env->xregs[1],
+                                 env->xregs[2], env->xregs[3]));
+        return;
+    case DARWIN_SYS_fsgetpath:
+        unix_result(env, "fsgetpath",
+                    darwin_fsgetpath(env->xregs[0], env->xregs[1],
+                                     env->xregs[2], env->xregs[3]));
+        return;
+    case DARWIN_SYS_fstat64:
+        unix_result(env, "fstat64", darwin_fstat64(env->xregs[0], env->xregs[1]));
+        return;
+    case DARWIN_SYS_fstatat64:
+        unix_result(env, "fstatat64",
+                    darwin_fstatat64(env->xregs[0], env->xregs[1],
+                                     env->xregs[2], env->xregs[3]));
+        return;
+    case DARWIN_SYS_dup:
+        unix_result(env, "dup", darwin_dup(env->xregs[0]));
+        return;
+    case DARWIN_SYS_close:
+        unix_result(env, "close", darwin_close(env->xregs[0]));
+        return;
+    case DARWIN_SYS_fcntl:
+        if ((uint32_t)env->xregs[1] == DARWIN_F_ADDFILESIGS_RETURN) {
+            unix_result(env, "fcntl",
+                        darwin_addfilesigs_return(env->xregs[0], env->xregs[2]));
+            return;
+        }
+        if ((uint32_t)env->xregs[1] == DARWIN_F_GETPATH) {
+            unix_result(env, "fcntl", darwin_getpath(env->xregs[0], env->xregs[2]));
+            return;
+        }
+        if (loader_trace) {
+            info_report("fcntl: fd %u cmd %u", (unsigned)env->xregs[0],
+                        (unsigned)env->xregs[1]);
+        }
+        break;
+
     case DARWIN_SYS_exit:
         /* exit terminates the process with the low 8 bits of rval: that is
          * the wait status, and it is what the fixture gate reads back. */
@@ -144,13 +316,68 @@ static void unix_syscall(CPUARMState *env, int32_t number)
             return;
         }
     }
-    default:
-        error_report("the guest asked for unix syscall %d at pc 0x%" PRIx64
-                     " and it is not implemented; the priority list is the"
-                     " mapped census soak (FINDINGS 76)",
-                     number, (uint64_t)env->pc);
-        exit(1);
+
+    case DARWIN_SYS_shared_region_map_and_slide_2_np: {
+        int ret;
+
+        if (loader_trace) {
+            info_report("shared_region_map_and_slide_2_np: %u files, %u mappings",
+                        (uint32_t)env->xregs[0], (uint32_t)env->xregs[2]);
+        }
+        if (!(uint32_t)env->xregs[0] || !(uint32_t)env->xregs[2]) {
+            unix_result(env, "shared_region_map_and_slide_2_np", 0);
+            return;
+        }
+        ret = darwin_region_request(env->xregs[0], env->xregs[1],
+                                    env->xregs[2], env->xregs[3]);
+        if (ret) {
+            unix_result(env, "shared_region_map_and_slide_2_np", ret);
+            return;
+        }
+        break; /* Retain the named refusal until the region can be populated. */
     }
+
+    case DARWIN_SYS_shared_region_check_np: {
+        /* The first rung of phase 2's shared-cache support. dyld asks where
+         * the shared region's first mapping is; an empty region answers
+         * ENOMEM and dyld must open the cache before configuring it through
+         * unix 536. The sentinel pointer values (-1: no more map_with_linking,
+         * NULL: I unmapped it) are handled inside darwin_shared_region_check,
+         * in XNU's order (vm_unix.c:1020-1035). x0 and CF follow every other
+         * returning row: errno-or-zero in x0, CF set on error. */
+        uint64_t *out = (uint64_t *)(uintptr_t)env->xregs[0];
+        int error = darwin_shared_region_check(out);
+        env->xregs[0] = error;
+        env->CF = error != 0;
+        return;
+    }
+
+    case DARWIN_SYS_getpid:
+        /* XNU answers from current_pid() - the task's own pid in the guest
+         * kernel (bsd/kern/kern_prot.c). There is no guest process table
+         * here, so the honest number is the emulator's own: dyld and
+         * anything later that keys on a pid gets one consistent identity
+         * for this one task. */
+        env->xregs[0] = (uint64_t)getpid();
+        env->CF = 0;
+        return;
+
+    case DARWIN_SYS_getuid:
+    case DARWIN_SYS_geteuid:
+        /* XNU answers from the task's credential - cr_ruid for getuid,
+         * cr_uid for geteuid. The emulator runs as one user and has no
+         * credential machinery, so the host's own real and effective uids
+         * are the faithful answer; the setuid writes stay refused. */
+        env->xregs[0] = number == DARWIN_SYS_getuid ? getuid() : geteuid();
+        env->CF = 0;
+        return;
+
+    }
+    error_report("the guest asked for unix syscall %d at pc 0x%" PRIx64
+                 " and it is not implemented; the priority list is the"
+                 " mapped census soak (FINDINGS 76)",
+                 number, (uint64_t)env->pc);
+    exit(1);
 }
 
 static void mach_syscall(CPUARMState *env, int32_t number)
@@ -197,10 +424,43 @@ static void platform_syscall(CPUARMState *env)
 
     switch (code) {
     case 2: /* set cthread */
+        /* machine_thread_set_tsd_base (osfmk/arm64/pcb.c:1392-1418) does two
+         * things with this one value, and this row was doing neither to the
+         * register: the thread's field (`thread->machine.cthread_self =
+         * tsd_base`, pcb.c:1409) and, because it is the current thread, the
+         * architectural register itself - `set_tpidrro(tsd_base)` at
+         * pcb.c:1414, "for the current thread, activate the TSD base now",
+         * a bare `msr TPIDRRO_EL0` (osfmk/arm/machdep_call.c:56-59). XNU
+         * also zeroes a base above the task's map maximum (pcb.c:1400-1406);
+         * there is no per-task map here, so every guest address is accepted -
+         * dyld passes a pointer into its own mapped image.
+         *
+         * Why the register write matters, measured 2026-12-13: dyld installs
+         * its TSD base through this row (__thread_set_tsd_base,
+         * dyld+0x81cb8 in the arm64e slice the loader selects: x3 = 2,
+         * x16 = 0x80000000), and every error path it takes afterwards reads
+         * TPIDRRO_EL0 - _cerror_nocancel (dyld+0x31f4) loads the per-thread
+         * errno pointer out of [TPIDRRO_EL0 + 8] at +0x3200, falling back to
+         * a static only when that pointer is NULL. With the register left at
+         * its reset value of 0 the load faults at address 0x8. That is how
+         * this target first met the register: shared_region_check_np
+         * answering ENOMEM (the empty-region answer, vm_unix.c:985-990)
+         * sent dyld into cerror, and cerror died reading [0 + 8] - a host
+         * SIGSEGV inside the TCG buffer that looked like a fault in our new
+         * syscall row but was a fault in the error path after it. The offsets
+         * are the slice's: the fat dyld carries two arm64e slices and the
+         * other one lays these functions out differently (measured the same
+         * day against the sub 0x8000000c slice before the running slice was
+         * pinned down by the refused pc). */
         cthread_self = env->xregs[0];
+        env->cp15.tpidrro_el[0] = cthread_self;
         return;
     case 3: /* get cthread */
-        env->xregs[0] = cthread_self;
+        /* thread_get_cthread_self (osfmk/arm/machdep_call.c:69-76) reads the
+         * register - get_tpidrro() - and asserts it equals the stored field;
+         * with one thread and one writer they are the same value, and reading
+         * the register is what XNU does. */
+        env->xregs[0] = env->cp15.tpidrro_el[0];
         return;
     default:
         /* XNU kprintfs "unknown: %d" and returns with every register as
