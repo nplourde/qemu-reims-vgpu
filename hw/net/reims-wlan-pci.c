@@ -121,6 +121,8 @@ static void reims_wlan_pci_radio_down(ReimsWlanPCIState *s)
         s->radio_fd = -1;
     }
     s->radio_hello = false;
+    s->radio_caps = 0;
+    s->awdl_status = 5;
     s->connecting = false;
     /* the helper that answers next knows no channel of ours: the guest's
      * next request goes, even the same one */
@@ -141,6 +143,27 @@ void reims_wlan_ap_deliver(ReimsWlanPCIState *s,
     reims_wlan_pci_rx_frame(s, frame, len);
 }
 static void reims_wlan_pci_tx_drain(ReimsWlanPCIState *s);
+static void reims_wlan_pci_send_mac(ReimsWlanPCIState *s);
+static void reims_wlan_pci_send_identity(ReimsWlanPCIState *s, int kind,
+                                        bool enable, const uint8_t *mac)
+{
+    uint8_t msg[13] = { REIMS_WLAN_MSG_IDENTITY };
+    s->identity_seq[kind] = ++s->identity_serial;
+    reims_wlan_wire_put32(msg + 1, s->identity_seq[kind]);
+    msg[5] = kind;
+    msg[6] = enable;
+    if (enable) {
+        memcpy(msg + 7, mac, 6);
+    }
+    if (kind == 1) {
+        s->awdl_pending_enable = enable;
+        memcpy(s->awdl_pending, msg + 7, 6);
+        s->awdl_status = 1;
+    }
+    if (reims_wlan_pci_radio_send(s, msg, sizeof(msg)) != sizeof(msg)) {
+        reims_wlan_pci_radio_down(s);
+    }
+}
 
 /* One received wire message. */
 static void reims_wlan_pci_radio_message(ReimsWlanPCIState *s,
@@ -161,10 +184,39 @@ static void reims_wlan_pci_radio_message(ReimsWlanPCIState *s,
             return;
         }
         s->radio_hello = true;
+        s->radio_caps = len >= 6 ? reims_wlan_wire_get32(msg + 2) &
+            REIMS_WLAN_CAP_IDENTITIES : 0;
+        if (s->mac_valid) {
+            reims_wlan_pci_send_mac(s);
+        }
+        if (s->radio_caps & REIMS_WLAN_CAP_IDENTITIES) {
+            reims_wlan_pci_send_identity(s, 1, s->awdl_enabled, s->awdl_mac);
+        }
         s->connecting = false;
         trace_reims_wlan_pci_radio_event(1);
         reims_wlan_pci_interrupt(s, REIMS_WLAN_INT_RADIO);
         return;
+    case REIMS_WLAN_MSG_IDENTITY_RESULT: {
+        uint32_t sequence, status;
+        if (!s->radio_hello || !(s->radio_caps & REIMS_WLAN_CAP_IDENTITIES) ||
+            len != 9) {
+            return;
+        }
+        sequence = reims_wlan_wire_get32(msg + 1);
+        status = reims_wlan_wire_get32(msg + 5);
+        if (sequence == s->identity_seq[0] && status != 0) {
+            /* No station means no safe dual-identity service. */
+            reims_wlan_pci_radio_down(s);
+        } else if (sequence == s->identity_seq[1] && s->awdl_status == 1) {
+            s->awdl_status = status == 0 ? 2 : status == 1 ? 3 : 4;
+            if (status == 0) {
+                s->awdl_enabled = s->awdl_pending_enable;
+                memcpy(s->awdl_mac, s->awdl_pending, 6);
+            }
+            reims_wlan_pci_interrupt(s, REIMS_WLAN_INT_RADIO);
+        }
+        return;
+    }
     case REIMS_WLAN_MSG_RX_FRAMES:
         reims_wlan_batch_iter(&it, msg, len);
         while (reims_wlan_batch_next(&it)) {
@@ -276,6 +328,10 @@ static void reims_wlan_pci_send_mac(ReimsWlanPCIState *s)
 {
     uint8_t msg[7];
 
+    if (s->radio_caps & REIMS_WLAN_CAP_IDENTITIES) {
+        reims_wlan_pci_send_identity(s, 0, true, s->mac);
+        return;
+    }
     msg[0] = REIMS_WLAN_MSG_SET_MAC;
     memcpy(msg + 1, s->mac, 6);
     if (reims_wlan_pci_radio_send(s, msg, sizeof msg) < 0) {
@@ -469,6 +525,12 @@ static uint64_t reims_wlan_pci_read(void *opaque, hwaddr addr, unsigned size)
         return 1;
     case REIMS_WLAN_REG_RADIO:
         return s->radio_hello ? 1 : 0;
+    case REIMS_WLAN_REG_CAPS:
+        return s->radio_caps;
+    case REIMS_WLAN_REG_AWDL_SEQ:
+        return s->awdl_seq;
+    case REIMS_WLAN_REG_AWDL_STATUS:
+        return s->awdl_status;
     case REIMS_WLAN_REG_CHANNEL:
         return s->channel;
     case REIMS_WLAN_REG_INT_STATUS:
@@ -542,7 +604,30 @@ static void reims_wlan_pci_write(void *opaque, hwaddr addr, uint64_t val,
         s->mac[5] = (val >> 8) & 0xff;
         return;
     case REIMS_WLAN_REG_MAC_KICK:
+        s->mac_valid = true;
         reims_wlan_pci_send_mac(s);
+        return;
+    case REIMS_WLAN_REG_AWDL_LO:
+        reims_wlan_wire_put32(s->awdl_stage, val);
+        return;
+    case REIMS_WLAN_REG_AWDL_HI:
+        reims_wlan_wire_put16(s->awdl_stage + 4, val);
+        return;
+    case REIMS_WLAN_REG_AWDL_ENABLE:
+        s->awdl_enable = val;
+        return;
+    case REIMS_WLAN_REG_AWDL_KICK:
+        if (s->awdl_status == 1) {
+            return; /* at most one pending request */
+        }
+        s->awdl_seq = val;
+        if (!(s->radio_caps & REIMS_WLAN_CAP_IDENTITIES)) {
+            s->awdl_status = 5;
+        } else if (s->awdl_enable > 1) {
+            s->awdl_status = 3;
+        } else {
+            reims_wlan_pci_send_identity(s, 1, s->awdl_enable, s->awdl_stage);
+        }
         return;
     case REIMS_WLAN_REG_CHANNEL_REQ:
         /* a number no band has is not passed on, nor cut down to one it
@@ -683,6 +768,13 @@ static void reims_wlan_pci_reset(Object *obj, ResetType type)
     s->int_status = 0;
     s->int_enable = 0;
     s->control = 0;
+    s->mac_valid = false;
+    s->awdl_enabled = false;
+    s->awdl_enable = 0;
+    s->awdl_seq = 0;
+    memset(s->awdl_mac, 0, 6);
+    /* Closing the connection releases both helper contexts before reconnect. */
+    reims_wlan_pci_radio_down(s);
     s->channel = 0;
     timer_del(s->channel_timer);
     s->stat_rx = s->stat_tx = s->stat_drop = 0;
@@ -737,6 +829,28 @@ static const VMStateDescription vmstate_reims_wlan_ap = {
     }
 };
 
+static bool reims_wlan_identities_needed(void *opaque)
+{
+    ReimsWlanPCIState *s = opaque;
+    return s->mac_valid || s->awdl_enabled;
+}
+
+static const VMStateDescription vmstate_reims_wlan_identities = {
+    .name = "reims-wlan-pci/identities",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = reims_wlan_identities_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(mac_valid, ReimsWlanPCIState),
+        VMSTATE_BOOL(awdl_enabled, ReimsWlanPCIState),
+        VMSTATE_UINT8_ARRAY(awdl_mac, ReimsWlanPCIState, 6),
+        VMSTATE_UINT8_ARRAY(awdl_stage, ReimsWlanPCIState, 6),
+        VMSTATE_UINT32(awdl_enable, ReimsWlanPCIState),
+        VMSTATE_UINT32(awdl_seq, ReimsWlanPCIState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_reims_wlan_pci = {
     .name = "reims-wlan-pci",
     .version_id = 1,
@@ -760,6 +874,7 @@ static const VMStateDescription vmstate_reims_wlan_pci = {
     },
     .subsections = (const VMStateDescription * const []) {
         &vmstate_reims_wlan_ap,
+        &vmstate_reims_wlan_identities,
         NULL
     }
 };

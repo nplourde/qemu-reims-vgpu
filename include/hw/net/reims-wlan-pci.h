@@ -64,8 +64,17 @@ OBJECT_DECLARE_SIMPLE_TYPE(ReimsWlanPCIState, REIMS_WLAN_PCI)
                                              * values are ignored. The
                                              * helper's regulatory list is
                                              * the gate past that */
-/* 0x040 reserved: the helper's own counters stay on the host, where its
- * log reads them; STAT_* above counts what crossed this device. */
+/* Optional identity extension. CAPS is zero with an old helper. KICK's
+ * value is a guest request token; RESULT_SEQ matches it on completion.
+ * STATUS: 0 idle, 1 pending, 2 success, 3 invalid, 4 failed, 5 unavailable.
+ * No firmware command bytes, slot numbers or resources come from the guest. */
+#define REIMS_WLAN_REG_CAPS           0x040
+#define REIMS_WLAN_REG_AWDL_LO        0x044
+#define REIMS_WLAN_REG_AWDL_HI        0x048
+#define REIMS_WLAN_REG_AWDL_ENABLE    0x04c
+#define REIMS_WLAN_REG_AWDL_KICK      0x050
+#define REIMS_WLAN_REG_AWDL_SEQ       0x054
+#define REIMS_WLAN_REG_AWDL_STATUS    0x058
 
 /*
  * The rings. Each is a circular array of REIMS_WLAN_DESC_SIZE-byte
@@ -169,6 +178,11 @@ struct ReimsWlanPCIState {
 
     /* The MAC staged by MAC_LO/HI for the next MAC_KICK. */
     uint8_t mac[6];
+    bool mac_valid;
+    uint32_t radio_caps, identity_serial, identity_seq[2];
+    uint8_t awdl_stage[6], awdl_pending[6], awdl_mac[6];
+    uint32_t awdl_enable, awdl_seq, awdl_status;
+    bool awdl_pending_enable, awdl_enabled;
 
     uint32_t stat_rx;
     uint32_t stat_tx;

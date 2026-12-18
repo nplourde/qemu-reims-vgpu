@@ -590,11 +590,89 @@ static void test_ap(void)
     unlink(path);
 }
 
+/* Local experiment: identities are acknowledged asynchronously, never by a
+ * successful socket send. Late responses cannot complete a newer operation. */
+static void test_identities(void)
+{
+    char path[] = "/tmp/reims-identities-XXXXXX";
+    uint8_t hello[] = { 1, 1, 1, 0, 0, 0 };
+    uint8_t msg[32], result[9] = { REIMS_WLAN_MSG_IDENTITY_RESULT };
+    uint32_t old_sequence;
+    int fd = mkstemp(path), devfn;
+    QTestState *q;
+
+    close(fd);
+    unlink(path);
+    fd = helper_bind(path);
+    q = qtest_initf("-machine q35 -device reims-wlan-pci,radio=%s", path);
+    devfn = find_device(q);
+    g_assert_cmpint(devfn, >=, 0);
+    cfg_writel(q, devfn, 0x10, BAR_BASE);
+    cfg_writel(q, devfn, 0x04, 6);
+    poll_in(fd);
+    radio_fd = accept(fd, NULL, NULL);
+    g_assert_cmpint(radio_fd, >=, 0);
+    helper_send(hello, sizeof(hello));
+    reg_waitl(q, REIMS_WLAN_REG_CAPS, REIMS_WLAN_CAP_IDENTITIES);
+    g_assert_cmpint(helper_recv(msg, sizeof(msg)), ==, 13);
+    g_assert_cmpint(msg[5], ==, 1);
+    g_assert_cmpint(msg[6], ==, 0); /* initial AWDL disabled */
+    memcpy(result + 1, msg + 1, 4);
+    helper_send(result, sizeof(result));
+    reg_waitl(q, REIMS_WLAN_REG_AWDL_STATUS, 2);
+
+    reg_writel(q, REIMS_WLAN_REG_AWDL_LO, 0x03020102);
+    reg_writel(q, REIMS_WLAN_REG_AWDL_HI, 0x0504);
+    reg_writel(q, REIMS_WLAN_REG_AWDL_ENABLE, 1);
+    reg_writel(q, REIMS_WLAN_REG_AWDL_KICK, 17);
+    g_assert_cmpuint(reg_readl(q, REIMS_WLAN_REG_AWDL_SEQ), ==, 17);
+    g_assert_cmpuint(reg_readl(q, REIMS_WLAN_REG_AWDL_STATUS), ==, 1);
+    g_assert_cmpint(helper_recv(msg, sizeof(msg)), ==, 13);
+    g_assert_cmpmem(msg + 7, 6, "\x02\x01\x02\x03\x04\x05", 6);
+    old_sequence = reims_wlan_wire_get32(msg + 1);
+    memcpy(result + 1, msg + 1, 4);
+    helper_send(result, sizeof(result) - 1); /* malformed result is ignored */
+    g_assert_cmpuint(reg_readl(q, REIMS_WLAN_REG_AWDL_STATUS), ==, 1);
+    helper_send(result, sizeof(result));
+    reg_waitl(q, REIMS_WLAN_REG_AWDL_STATUS, 2);
+
+    reg_writel(q, REIMS_WLAN_REG_AWDL_ENABLE, 0);
+    reg_writel(q, REIMS_WLAN_REG_AWDL_KICK, 18);
+    g_assert_cmpint(helper_recv(msg, sizeof(msg)), ==, 13);
+    g_assert_cmpuint(reims_wlan_wire_get32(msg + 1), !=, old_sequence);
+    helper_send(result, sizeof(result)); /* stale completion */
+    g_assert_cmpuint(reg_readl(q, REIMS_WLAN_REG_AWDL_STATUS), ==, 1);
+    memcpy(result + 1, msg + 1, 4);
+    helper_send(result, sizeof(result));
+    reg_waitl(q, REIMS_WLAN_REG_AWDL_STATUS, 2);
+
+    reg_writel(q, REIMS_WLAN_REG_AWDL_ENABLE, 2);
+    reg_writel(q, REIMS_WLAN_REG_AWDL_KICK, 19);
+    g_assert_cmpuint(reg_readl(q, REIMS_WLAN_REG_AWDL_STATUS), ==, 3);
+    close(radio_fd);
+    radio_fd = -1;
+    reg_waitl(q, REIMS_WLAN_REG_CAPS, 0);
+    reg_waitl(q, REIMS_WLAN_REG_AWDL_STATUS, 5);
+    /* Reconnect to a legacy helper: no capability, no identity messages. */
+    helper_accept(fd, msg, sizeof(msg));
+    reg_waitl(q, REIMS_WLAN_REG_RADIO, 1);
+    g_assert_cmpuint(reg_readl(q, REIMS_WLAN_REG_CAPS), ==, 0);
+    reg_writel(q, REIMS_WLAN_REG_AWDL_KICK, 20);
+    g_assert_cmpuint(reg_readl(q, REIMS_WLAN_REG_AWDL_STATUS), ==, 5);
+
+    qtest_quit(q);
+    close(radio_fd);
+    radio_fd = -1;
+    close(fd);
+    unlink(path);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
     qtest_add_func("/reims-wlan-pci/radio", test_radio);
     qtest_add_func("/reims-wlan-pci/control", test_control);
     qtest_add_func("/reims-wlan-pci/ap", test_ap);
+    qtest_add_func("/reims-wlan-pci/identities", test_identities);
     return g_test_run();
 }

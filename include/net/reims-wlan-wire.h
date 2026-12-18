@@ -30,6 +30,9 @@
 #define REIMS_WLAN_MSG_SET_CHANNEL   0x05 /* device to helper: u16_le */
 #define REIMS_WLAN_MSG_GET_STATS     0x06 /* device to helper */
 #define REIMS_WLAN_MSG_STATS         0x07 /* helper to device, see below */
+#define REIMS_WLAN_MSG_IDENTITY      0x08 /* u32 seq,u8 kind,u8 enable,MAC[6] */
+#define REIMS_WLAN_MSG_IDENTITY_RESULT 0x09 /* u32 seq,u32 status */
+#define REIMS_WLAN_CAP_IDENTITIES    1
 
 /* Bumped on incompatible change; the helper refuses a mismatched peer. */
 #define REIMS_WLAN_WIRE_VERSION      1
