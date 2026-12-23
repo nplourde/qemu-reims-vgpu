@@ -67,25 +67,29 @@ void mtk_adv_note_command(MtkAdvState *s, const uint8_t *cmd, size_t len)
         set->addr_pending = !set->params_set;
         return;
     case MTK_ADV_SET_PARAMS:
-        /* handle, event type, two PHYs, filter policy, own address type */
-        if (len < 3 + 22 || cmd[3] >= MTK_ADV_MAX_SETS) {
+        /* the capture's frames carry the extended form's 25 parameters:
+         * the handle, the intervals, the filter policy, the
+         * Own_Address_Type at parameter 10, and the rest */
+        if (len != 28 || cmd[3] >= MTK_ADV_MAX_SETS) {
             return;
         }
         set = &s->sets[cmd[3]];
         set->params_set = true;
-        set->own_addr_type = cmd[9];
+        set->own_addr_type = cmd[13];
         return;
     default:
         return;
     }
 }
 
-/* an enable's sets: Enable, NumberOfSets, then Handle and Duration each */
+/* an enable's sets: Enable, NumberOfSets, then each set's Handle,
+ * Duration (2) and Max_Extended_Events (1). The capture's one-set enable
+ * that the guest loops on is 9 bytes: 39 20 06 01 01 00 00 00 00. */
 static bool adv_enable(const uint8_t *cmd, size_t len)
 {
     return len >= 5 && adv_opcode(cmd) == MTK_ADV_SET_ENABLE &&
            cmd[3] == 1 && cmd[4] >= 1 && cmd[4] <= MTK_ADV_MAX_SETS &&
-           len == 5 + 3 * (size_t)cmd[4];
+           len == 5 + 4 * (size_t)cmd[4];
 }
 
 size_t mtk_adv_replay_for(const MtkAdvState *s, const uint8_t *cmd,
@@ -99,7 +103,7 @@ size_t mtk_adv_replay_for(const MtkAdvState *s, const uint8_t *cmd,
         return 0;
     }
     for (i = 0; i < cmd[4] && n < max; i++) {
-        handle = cmd[5 + 3 * i];
+        handle = cmd[5 + 4 * i];
         if (handle >= MTK_ADV_MAX_SETS) {
             continue;
         }

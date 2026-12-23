@@ -26,13 +26,17 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* the commands this watches, and HCI Reset, which ends every set */
+/* the commands this watches, and HCI Reset, which ends every set.
+ * The capture of a macOS 26 guest driving an MT7921 shows 0x203a with no
+ * parameters, which is the form that names no set and so ends them all;
+ * 0x203b, which that guest never sent, removes one set, named by its
+ * handle. */
 #define MTK_ADV_HCI_RESET       0x0c03
 #define MTK_ADV_SET_RAND_ADDR   0x2035
 #define MTK_ADV_SET_PARAMS      0x2036
 #define MTK_ADV_SET_ENABLE      0x2039
-#define MTK_ADV_REMOVE_SET      0x203c
-#define MTK_ADV_CLEAR_SETS      0x203d
+#define MTK_ADV_CLEAR_SETS      0x203a
+#define MTK_ADV_REMOVE_SET      0x203b
 
 /* the Own_Address_Types whose sets carry a rotating address */
 #define MTK_ADV_ADDR_RANDOM     1
