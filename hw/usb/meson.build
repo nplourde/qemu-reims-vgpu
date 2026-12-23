@@ -47,7 +47,7 @@ system_ss.add(when: 'CONFIG_USB_AUDIO', if_true: files('dev-audio.c'))
 system_ss.add(when: 'CONFIG_USB_SERIAL', if_true: files('dev-serial.c'))
 system_ss.add(when: 'CONFIG_USB_NETWORK', if_true: files('dev-network.c'))
 if host_os == 'linux'
-  system_ss.add(when: 'CONFIG_USB_BT_HCI', if_true: files('dev-bt-hci.c'))
+  system_ss.add(when: 'CONFIG_USB_BT_HCI', if_true: files('dev-bt-hci.c', 'mtk-adv.c'))
 endif
 system_ss.add(when: 'CONFIG_PC87560', if_true: files('pc87560-ohci.c'))
 if host_os != 'windows'
