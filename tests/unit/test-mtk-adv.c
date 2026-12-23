@@ -74,20 +74,22 @@ static size_t cmd_only(uint8_t *buf, uint16_t opcode)
     return cmd(buf, opcode, NULL, 0);
 }
 
-/* a completion the host sends: Command Status, or Command Complete */
+/* a completion the host sends: Command Status, code, length 4, status,
+ * opcode and a packet count; or Command Complete, code, length 4, a packet
+ * count, the opcode, and the status */
 static size_t completion(uint8_t *buf, uint8_t code, uint16_t opcode,
                          uint8_t status)
 {
     buf[0] = code;
-    buf[2] = opcode;
-    buf[3] = opcode >> 8;
-    if (code == 0x0f) {
-        buf[1] = 3;
-        buf[4] = status;
-        return 5;
-    }
     buf[1] = 4;
-    buf[4] = 0;
+    buf[3] = opcode;
+    buf[4] = opcode >> 8;
+    if (code == 0x0f) {
+        buf[2] = status;
+        buf[5] = 0;
+        return 6;
+    }
+    buf[2] = 0;
     buf[5] = status;
     return 6;
 }
