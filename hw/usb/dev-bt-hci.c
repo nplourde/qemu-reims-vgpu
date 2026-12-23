@@ -490,10 +490,10 @@ static bool usb_bt_hci_adv_completion(USBBtHciState *s, const uint8_t *evt,
     if (!mtk_adv_consume_event(&s->mtk_adv, evt, len)) {
         return false;
     }
-    opcode = evt[2] | evt[3] << 8;
-    /* Command Status keeps its status after the opcode, Command Complete
-     * after the opcode and a packet count */
-    at = evt[0] == 0x0f ? 4 : 5;
+    opcode = evt[3] | evt[4] << 8;
+    /* Command Status keeps its status first, before the opcode; Command
+     * Complete keeps the status after the opcode */
+    at = evt[0] == 0x0f ? 2 : 5;
     status = len > at ? evt[at] : 0;
     trace_usb_bt_hci_mtk_adv_swallow(opcode, status);
     if (status) {

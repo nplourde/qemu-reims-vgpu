@@ -19,11 +19,13 @@ static uint16_t adv_opcode(const uint8_t *cmd)
     return (uint16_t)(cmd[0] | cmd[1] << 8);
 }
 
-/* the event's Command Complete and Command Status carry the opcode of the
- * command they complete after the parameter length */
+/* the event's Command Complete and Command Status: Command Complete keeps
+ * a packet count before the opcode, Command Status keeps its status there.
+ * Either way the opcode of the command completed is the event's fourth
+ * byte */
 static uint16_t completion_opcode(const uint8_t *evt)
 {
-    return (uint16_t)(evt[2] | evt[3] << 8);
+    return (uint16_t)(evt[3] | evt[4] << 8);
 }
 
 void mtk_adv_reset(MtkAdvState *s)
@@ -134,7 +136,7 @@ bool mtk_adv_inject_sent(MtkAdvState *s, const MtkAdvReplay *replay)
 
 bool mtk_adv_consume_event(MtkAdvState *s, const uint8_t *evt, size_t len)
 {
-    if (s->n_injected == 0 || len < 4 ||
+    if (s->n_injected == 0 || len < 5 ||
         (evt[0] != 0x0e && evt[0] != 0x0f)) {
         return false;
     }
