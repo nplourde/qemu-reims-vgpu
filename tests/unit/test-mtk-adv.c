@@ -31,19 +31,25 @@ static size_t addr_cmd(uint8_t *buf, uint8_t handle, uint8_t c0, uint8_t c1,
     return cmd(buf, MTK_ADV_SET_RAND_ADDR, params, sizeof(params));
 }
 
+/* a set's parameters as the 26 guest sends them: 25 parameters, the handle,
+ * the two intervals, the filter policy, the Own_Address_Type at parameter
+ * 10, and the channels. The bytes are a capture's. */
 static size_t params_cmd(uint8_t *buf, uint8_t handle, uint8_t own_type)
 {
-    uint8_t params[22] = { handle, 0x13, 0x00, 0x01, 0x01, 0x00, own_type,
-                           0x00, 0, 0, 0, 0, 0, 0, 0x40, 0x06, 0, 0, 0, 0,
-                           0, 0 };
+    uint8_t params[25] = { handle, 0x13, 0x00, 0xb0, 0x01, 0x00, 0xb0, 0x01,
+                           0x00, 0x07, own_type, 0, 0, 0, 0, 0, 0, 0, 0,
+                           0x7f, 0x01, 0x00, 0x02, 0, 0 };
 
     return cmd(buf, MTK_ADV_SET_PARAMS, params, sizeof(params));
 }
 
+/* an enable: Enable, NumberOfSets, then each set's Handle, Duration and
+ * Max_Extended_Events; the capture's one-set enable is 39 20 06 01 01 00
+ * 00 00 00 */
 static size_t enable_cmd(uint8_t *buf, uint8_t enable, const uint8_t *sets,
                          size_t n)
 {
-    uint8_t params[2 + 3 * MTK_ADV_MAX_SETS];
+    uint8_t params[2 + 4 * MTK_ADV_MAX_SETS];
     size_t at = 0;
     size_t i;
 
@@ -51,6 +57,7 @@ static size_t enable_cmd(uint8_t *buf, uint8_t enable, const uint8_t *sets,
     params[at++] = n;
     for (i = 0; i < n; i++) {
         params[at++] = sets[i];
+        params[at++] = 0;
         params[at++] = 0;
         params[at++] = 0;
     }
@@ -237,6 +244,12 @@ static void test_disable_not_replayed(void)
     g_assert_cmpuint(mtk_adv_replay_for(&s, cmd_buf, len, replay,
                                         ARRAY_SIZE(replay)), ==, 0);
 
+    /* the capture's other disable: Enable 0 and no sets at all */
+    len = cmd(cmd_buf, MTK_ADV_SET_ENABLE, (const uint8_t []){ 0, 0 }, 2);
+    mtk_adv_note_command(&s, cmd_buf, len);
+    g_assert_cmpuint(mtk_adv_replay_for(&s, cmd_buf, len, replay,
+                                        ARRAY_SIZE(replay)), ==, 0);
+
     g_assert_cmpuint(enable(&s, (const uint8_t []){ 0 }, 1, replay,
                            ARRAY_SIZE(replay)), ==, 1);
 }
@@ -403,6 +416,38 @@ static void test_completions(void)
                            ARRAY_SIZE(replay)), ==, 0);
 }
 
+/* the exact frames a macOS 26 guest sent to an MT7921 on 2026-12-23, from
+ * its usbmon capture: the refused address, then the parameters with the
+ * Own_Address_Type at parameter 10, then the 9-byte enable the guest loops
+ * on. The enable of that set takes the address command back. */
+static void test_measured_frames(void)
+{
+    static const uint8_t measured_params[] = {
+        0x36, 0x20, 0x19, 0x03, 0x10, 0x00, 0x80, 0x0c, 0x00, 0x80, 0x0c,
+        0x00, 0x07, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x7f, 0x01, 0x00, 0x02, 0x03, 0x00
+    };
+    static const uint8_t measured_addr[] = {
+        0x35, 0x20, 0x07, 0x03, 0x16, 0xe7, 0x06, 0xbb, 0x48, 0xe7
+    };
+    static const uint8_t measured_enable[] = {
+        0x39, 0x20, 0x06, 0x01, 0x01, 0x03, 0x00, 0x00, 0x00
+    };
+    MtkAdvState s = { };
+    MtkAdvReplay replay[MTK_ADV_MAX_SETS];
+    size_t n;
+
+    mtk_adv_note_command(&s, measured_addr, sizeof(measured_addr));
+    mtk_adv_note_command(&s, measured_params, sizeof(measured_params));
+
+    n = mtk_adv_replay_for(&s, measured_enable, sizeof(measured_enable),
+                           replay, ARRAY_SIZE(replay));
+    g_assert_cmpuint(n, ==, 1);
+    g_assert_cmpuint(replay[0].handle, ==, 3);
+    g_assert_cmpmem(replay[0].cmd, replay[0].len,
+                    measured_addr, sizeof(measured_addr));
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -418,6 +463,7 @@ int main(int argc, char **argv)
     g_test_add_func("/mtk-adv/remove-clears", test_remove_clears);
     g_test_add_func("/mtk-adv/hci-reset", test_hci_reset);
     g_test_add_func("/mtk-adv/bounds-and-ragged", test_bounds_and_ragged);
+    g_test_add_func("/mtk-adv/measured-frames", test_measured_frames);
     g_test_add_func("/mtk-adv/completions", test_completions);
     return g_test_run();
 }
