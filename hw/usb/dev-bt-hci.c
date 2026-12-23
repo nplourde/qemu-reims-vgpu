@@ -42,6 +42,7 @@
 #include "qemu/sockets.h"
 #include "qemu/timer.h"
 #include "hw/core/qdev-properties.h"
+#include "hw/usb/mtk-adv.h"
 #include "hw/usb/usb.h"
 #include "migration/vmstate.h"
 #include "monitor/monitor.h"
@@ -201,6 +202,9 @@ struct USBBtHciState {
     /* WMT answers, by op, waiting for the guest's read */
     uint8_t wmt_reply[MTK_WMT_REPLIES];
     unsigned wmt_replies;
+
+    /* the guest's LE advertising sets, as the MT7921's firmware needs them */
+    MtkAdvState mtk_adv;
 
     /* usbfs: the adapter's interfaces, endpoints and transfers */
     unsigned usbfs_ifaces;
@@ -474,6 +478,31 @@ static void usb_bt_hci_send(USBBtHciState *s, uint8_t type,
     }
 }
 
+/* the completion of a command this put on the wire: it completes that, not
+ * anything the guest sent, and the guest must not see it */
+static bool usb_bt_hci_adv_completion(USBBtHciState *s, const uint8_t *evt,
+                                      size_t len)
+{
+    uint16_t opcode;
+    uint8_t status;
+    size_t at;
+
+    if (!mtk_adv_consume_event(&s->mtk_adv, evt, len)) {
+        return false;
+    }
+    opcode = evt[2] | evt[3] << 8;
+    /* Command Status keeps its status after the opcode, Command Complete
+     * after the opcode and a packet count */
+    at = evt[0] == 0x0f ? 4 : 5;
+    status = len > at ? evt[at] : 0;
+    trace_usb_bt_hci_mtk_adv_swallow(opcode, status);
+    if (status) {
+        warn_report_once("usb-bt-hci: the adapter refused a replayed "
+                         "advertising address: status 0x%02x", status);
+    }
+    return true;
+}
+
 static void usb_bt_hci_read(void *opaque)
 {
     USBBtHciState *s = opaque;
@@ -499,6 +528,9 @@ static void usb_bt_hci_read(void *opaque)
 
     switch (s->rx[0]) {
     case HCI_EVENT_PKT:
+        if (usb_bt_hci_adv_completion(s, s->rx + 1, len - 1)) {
+            break;
+        }
         if (len >= 1 + HCI_EVENT_HDR_SIZE) {
             trace_usb_bt_hci_event(s->rx[1], len - 1);
         }
@@ -553,6 +585,7 @@ static void usb_bt_hci_handle_reset(USBDevice *dev)
     bt_queue_clear(&s->acl);
     s->acl_out_len = 0;
     s->wmt_replies = 0;
+    mtk_adv_reset(&s->mtk_adv);
     /* what came in of a packet from the adapter before is not the new
      * guest's */
     s->evt_in_len = 0;
@@ -580,13 +613,37 @@ static void usb_bt_hci_handle_control(USBDevice *dev, USBPacket *p,
 
     switch (request) {
     case ClassDeviceOutRequest | 0:
-    case ClassInterfaceOutRequest | 0:
+    case ClassInterfaceOutRequest | 0: {
+        MtkAdvReplay replay[MTK_ADV_MAX_SETS];
+        size_t n, i;
+
         /* an HCI command */
         if (length >= 3) {
             trace_usb_bt_hci_command(lduw_le_p(data), length);
         }
+        mtk_adv_note_command(&s->mtk_adv, data, length);
+        /* an enable for a set whose address the firmware refused when the
+         * guest sent it takes that address, the guest's own command, on
+         * the wire just before the enable that needs it: the host takes
+         * commands in order, and the enable's parameters are on the
+         * controller by now */
+        n = mtk_adv_replay_for(&s->mtk_adv, data, length, replay,
+                               ARRAY_SIZE(replay));
+        for (i = 0; i < n; i++) {
+            if (!mtk_adv_inject_sent(&s->mtk_adv, &replay[i])) {
+                warn_report_once("usb-bt-hci: too many replayed advertising "
+                                 "addresses await their completions; this "
+                                 "enable goes without its address");
+                continue;
+            }
+            trace_usb_bt_hci_mtk_adv_replay(replay[i].handle,
+                                            replay[i].len);
+            usb_bt_hci_send(s, HCI_COMMAND_PKT, replay[i].cmd,
+                            replay[i].len);
+        }
         usb_bt_hci_send(s, HCI_COMMAND_PKT, data, length);
         break;
+    }
     case VendorDeviceRequest | MTK_REQ_REG_READ: {
         uint32_t reg = (uint32_t)value << 16 | index;
         size_t i;
@@ -708,6 +765,9 @@ static void usbfs_deliver(USBBtHciState *s, bool evt, const uint8_t *pkt,
         return;
     }
     if (evt) {
+        if (usb_bt_hci_adv_completion(s, pkt, len)) {
+            return;
+        }
         trace_usb_bt_hci_event(pkt[0], len);
         bt_queue_push(s, &s->evt, s->ep_evt, pkt, len);
     } else {
