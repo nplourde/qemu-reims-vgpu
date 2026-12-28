@@ -73,6 +73,31 @@ driver can miss the completion of its first control command, and its
 interface then never comes up. Without the queue the device stays
 promiscuous and passes the guest every frame its backend delivers.
 
+The root disk
+-------------
+
+macOS reads more than a GiB of its disk until it shows the desktop, mostly in
+small pieces, one after the other. Two options on the root disk's device
+shorten its waits:
+
+ * ``iothread=ID``, with ``-object iothread,id=ID``, serves the disk on a
+   thread of its own instead of the main loop.
+ * ``read-ahead=FILE`` keeps a list of what the guest read in the minute after
+   its first read. The next start reads that into the host's page cache ahead
+   of the guest. It helps where the host has none of the disk in its memory,
+   as after the host's own start. FILE need not exist; one that belongs to
+   another disk has no effect. With ``cache=none`` or ``cache=directsync`` on
+   the drive nothing is read ahead. On a slow disk it gives way to the guest's
+   own reads, and it ends early where the host has less than 1 GiB of memory to
+   give.
+
+.. code-block:: bash
+  :caption: The root disk with both
+
+       -object iothread,id=disk \
+       -drive file="$DISK",if=none,id=root,format=raw \
+       -device vmapple-virtio-blk-pci,variant=root,drive=root,iothread=disk,read-ahead="$DISK.starts" \
+
 Under TCG
 ---------
 
@@ -146,6 +171,11 @@ which starts each CPU with the keys of the CPU that powers it on. Under KVM
 the machine always sets it, and has KVM pass the guest's ``CPU_ON`` calls to
 QEMU for it.
 
+Under TCG each signing and each check of a pointer is a call and a hash, and
+macOS makes both at almost every function call. ``-cpu max,pauth-null=on``
+makes them a move instead, and leaves the guest without that protection (see
+:doc:`cpu-features`).
+
 Clock
 -----
 
@@ -188,3 +218,11 @@ none`` or the ``scroll`` events of ``input-send-event``, scroll the guest
 point by point, both ways, with the momentum the host gave the gesture. A
 wheel's notch scrolls a fixed 20 pixels there. Other guests see a HID mouse
 with an absolute pointer and two wheels.
+
+The guest has each move of the pointer with its next read, 1000 times a second
+from a fast mouse, and macOS works through each in several processes. Where the
+guest's CPUs are emulated, that costs it frames.
+``-global usb-vmapple-tablet.move-hold-us=4000`` holds a move that has nothing
+behind it until 4 ms after the guest's last read, and the moves that come
+meanwhile join it. Presses, releases and scrolling are never held. By default,
+0, nothing is.

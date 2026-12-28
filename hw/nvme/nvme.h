@@ -236,6 +236,9 @@ typedef struct NvmeNamespaceParams {
         uint16_t nabspf;
         uint16_t nabo;
     } atomic;
+
+    char     *read_ahead;
+    uint32_t x_read_ahead_seconds;
 } NvmeNamespaceParams;
 
 typedef struct NvmeAtomic {
@@ -308,7 +311,15 @@ typedef struct NvmeNamespace {
     QTAILQ_HEAD(, NvmeRequest) writes;
     /* The flushes that wait for some of them (nvme_flush_ns_cb()) */
     QTAILQ_HEAD(, NvmeFlushAIOCB) waiting_flushes;
+
+    struct ReadAhead *read_ahead; /* or NULL */
 } NvmeNamespace;
+
+/* The file with what the guest's starts read: see hw/block/read-ahead.h */
+#define DEFINE_NVME_READ_AHEAD_PROPERTIES(_state, _params) \
+    DEFINE_PROP_STRING("read-ahead", _state, _params.read_ahead), \
+    DEFINE_PROP_UINT32("x-read-ahead-seconds", _state, \
+                       _params.x_read_ahead_seconds, 60)
 
 static inline uint32_t nvme_nsid(NvmeNamespace *ns)
 {
@@ -420,6 +431,8 @@ static inline void nvme_fdp_stat_inc(uint64_t *a, uint64_t b)
 
 void nvme_ns_init_format(NvmeNamespace *ns);
 int nvme_ns_setup(NvmeNamespace *ns, Error **errp);
+void nvme_ns_read_ahead(NvmeNamespace *ns);
+void nvme_ns_read_ahead_end(NvmeNamespace *ns);
 void nvme_ns_drain(NvmeNamespace *ns);
 void nvme_ns_forget_writes(NvmeNamespace *ns);
 void nvme_ns_shutdown(NvmeNamespace *ns);
@@ -467,6 +480,7 @@ typedef struct NvmeRequest {
      * run it again (nvme_hold_on_error()).
      */
     bool                    held;
+    int64_t                 start_ns;   /* by the guest's clock */
     QTAILQ_ENTRY(NvmeRequest)entry;
     /*
      * A command that writes to a namespace is on that namespace's list of
@@ -643,6 +657,11 @@ typedef struct NvmeCtrl {
     /* The I/O completion queues whose doorbells are noted, not taken at once */
     unsigned long *noted_cqs;
     QEMUBH      *noted_bh;
+    /* For the oldest I/O command (nvme_stall_check()) */
+    QEMUTimer   *stall_timer;
+    QEMUBH      *stall_bh;
+    QEMUBH      *stall_over_bh;
+    bool        stalled;
     /* By queue id; that of the admin queue is not used */
     NvmeSQDoorbell *sq_db;
     bool        qs_created;
@@ -735,6 +754,9 @@ typedef struct NvmeCtrl {
 
     /* Runs held commands again as the VM resumes (nvme_run_held()) */
     VMChangeStateEntry *held_rerun;
+
+    /* Finishes the commands under way for a save (nvme_settle()) */
+    Notifier settle;
 } NvmeCtrl;
 
 typedef enum NvmeResetType {

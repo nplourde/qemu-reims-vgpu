@@ -9,6 +9,7 @@
 
 #include "qemu/osdep.h"
 #include "qemu/bswap.h"
+#include "qemu/units.h"
 #include "libqtest-single.h"
 #include "libqos/usb.h"
 #include "libqos/malloc-pc.h"
@@ -17,6 +18,10 @@
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#ifdef CONFIG_LINUX
+#include <sched.h>
+#include <sys/mount.h>
+#endif
 #endif
 
 /* capability registers */
@@ -43,6 +48,7 @@
 
 #define USBCMD_RS               (1 << 0)
 #define USBCMD_HCRST            (1 << 1)
+#define USBCMD_EWE              (1 << 10)
 #define USBSTS_HCH              (1 << 0)
 #define USBSTS_HCE              (1 << 12)
 #define PORTSC_CCS              (1 << 0)
@@ -92,16 +98,19 @@
 #define CR_NOOP                 23
 #define ER_TRANSFER             32
 #define ER_COMMAND_COMPLETE     33
+#define ER_MFINDEX_WRAP         39
 #define ER_NEC_REPLY            48
 #define CR_NEC_FIRMWARE_REVISION 49
 #define CR_NEC_CHALLENGE_RESPONSE 50
 #define CC_SUCCESS              1
+#define CC_USB_TRANSACTION_ERROR 4
 #define CC_TRB_ERROR            5
 #define CC_STALL_ERROR          6
 #define CC_SLOT_NOT_ENABLED     11
 #define CC_SHORT_PACKET         13
 #define CC_RING_UNDERRUN        14
 #define CC_RING_OVERRUN         15
+#define CC_STOPPED              26
 
 #define SPEED_ID_HIGH           3
 
@@ -1162,14 +1171,31 @@ typedef struct TabletReport {
     uint8_t buttons;
     uint16_t x, y;
     int8_t wheel;
+    /* usb-vmapple-tablet's, of a smooth scroll */
+    uint16_t phases;
 } TabletReport;
 
 /* An event as the window gives it: both axes, a button's change, one sync */
 typedef struct TabletEvent {
     enum { TABLET_MOVE, TABLET_PRESS, TABLET_RELEASE, TABLET_RELEASE_IN_PLACE,
-           TABLET_WHEEL_UP, TABLET_WHEEL_DOWN } kind;
+           TABLET_WHEEL_UP, TABLET_WHEEL_DOWN,
+           /* A smooth scroll of @y pixels up, a gesture's first, next, last */
+           TABLET_SCROLL_BEGAN, TABLET_SCROLL_CHANGED, TABLET_SCROLL_ENDED
+    } kind;
     uint16_t x, y;
 } TabletEvent;
+
+static void tablet_send_scroll(XHCITest *x, const TabletEvent *e)
+{
+    const char *phase = e->kind == TABLET_SCROLL_BEGAN ? "began" :
+                        e->kind == TABLET_SCROLL_CHANGED ? "changed" : "ended";
+
+    qtest_qmp_assert_success(x->qts,
+        "{'execute': 'input-send-event', 'arguments': {'events': ["
+        "{'type': 'scroll', 'data': {'axis': 'y', 'value': %d,"
+        " 'phase': %s, 'momentum': 'none'}}]}}",
+        e->y * 256, phase);
+}
 
 static void tablet_send(XHCITest *x, const TabletEvent *e)
 {
@@ -1191,6 +1217,11 @@ static void tablet_send(XHCITest *x, const TabletEvent *e)
             "{'type': 'abs', 'data': {'axis': 'y', 'value': %d}},"
             "{'type': 'btn', 'data': {'button': 'left', 'down': %i}}]}}",
             e->x, e->y, e->kind == TABLET_PRESS);
+        break;
+    case TABLET_SCROLL_BEGAN:
+    case TABLET_SCROLL_CHANGED:
+    case TABLET_SCROLL_ENDED:
+        tablet_send_scroll(x, e);
         break;
     case TABLET_RELEASE_IN_PLACE:
         qtest_qmp_assert_success(x->qts,
@@ -1329,6 +1360,507 @@ static void test_xhci_tablet_events_between_reads(void)
         g_assert_cmpuint(td, <, max_tds);
     }
 
+    xhci_test_end(&x);
+}
+
+/* The guest's next read of usb-vmapple-tablet */
+static void vmapple_tablet_next(XHCITest *x, uint64_t trb, uint64_t buf,
+                                const TabletReport *want)
+{
+    uint32_t status;
+    uint8_t r[20];
+
+    g_assert_cmpuint(xhci_transfer_event(x, &status), ==, trb);
+    g_assert_cmpuint(TRB_GET_CCODE(status), ==, CC_SUCCESS);
+    qtest_memread(x->qts, buf, r, sizeof(r));
+    g_assert_cmpuint(r[1], ==, want->buttons);
+    g_assert_cmpuint(lduw_le_p(&r[2]), ==, want->x);
+    g_assert_cmpuint(lduw_le_p(&r[4]), ==, want->y);
+    g_assert_cmpint(ldsw_le_p(&r[6]), ==, want->wheel);
+    g_assert_cmpuint(lduw_le_p(&r[18]), ==, want->phases);
+}
+
+/* The same, and that no other comes */
+static void vmapple_tablet_read(XHCITest *x, uint64_t trb, uint64_t buf,
+                                const TabletReport *want)
+{
+    vmapple_tablet_next(x, trb, buf, want);
+    g_assert_false(xhci_next_event(x, NULL, NULL));
+}
+
+#define VMAPPLE_TABLET_HOLDS "-device usb-vmapple-tablet,move-hold-us=4000"
+
+/*
+ * The same of usb-vmapple-tablet, Virtualization.framework's, which gives a
+ * scroll step a report of its own and then, before the pointer moves again,
+ * one that returns the scroll fields to 0. However many moves come between
+ * two reads, they are one report. Changes of the buttons still fill the queue:
+ * the guest then reads those it holds, in order, and after them the pointer as
+ * it is. With hold, a move with nothing behind it comes 4 ms after the last
+ * read, and without, the guest's next read has it.
+ */
+static void vmapple_tablet_events_between_reads(bool hold)
+{
+    static const struct {
+        const char *what;
+        struct {
+            /* so many moves of 10 pixels each, up to the event's own place */
+            unsigned int moves;
+            TabletEvent event;
+        } events[6];
+        unsigned int nr_events;
+        TabletReport reports[6];
+        unsigned int nr_reports;
+    } cases[] = {
+        { "moves: the last place",
+          { { 40, { TABLET_MOVE, 1100, 1200 } } }, 1,
+          { { 0, 1100, 1200, 0 } }, 1 },
+        { "a press after moves goes with the next read, where it was made",
+          { { 40, { TABLET_PRESS, 1300, 1400 } },
+            { 40, { TABLET_MOVE, 2300, 2400 } } }, 2,
+          { { 1, 1300, 1400, 0 }, { 1, 2300, 2400, 0 } }, 2 },
+        { "a drag's end: its last place, then the release at its own",
+          { { 40, { TABLET_MOVE, 1500, 1600 } },
+            { 0, { TABLET_RELEASE, 1520, 1620 } },
+            { 40, { TABLET_MOVE, 2900, 2901 } } }, 3,
+          { { 1, 1500, 1600, 0 }, { 0, 1520, 1620, 0 },
+            { 0, 2900, 2901, 0 } }, 3 },
+        { "a double click between moves: four changes in order",
+          { { 40, { TABLET_PRESS, 1101, 1102 } },
+            { 0, { TABLET_RELEASE, 1103, 1104 } },
+            { 0, { TABLET_PRESS, 1105, 1106 } },
+            { 0, { TABLET_RELEASE, 1107, 1108 } } }, 4,
+          { { 1, 1101, 1102, 0 }, { 0, 1103, 1104, 0 }, { 1, 1105, 1106, 0 },
+            { 0, 1107, 1108, 0 } }, 4 },
+        { "scroll steps stay apart from the moves around them",
+          { { 40, { TABLET_MOVE, 1700, 1800 } }, { 0, { TABLET_WHEEL_UP } },
+            { 0, { TABLET_WHEEL_DOWN } },
+            { 40, { TABLET_MOVE, 1900, 2000 } } }, 4,
+          { { 0, 1700, 1800, 0 }, { 0, 1700, 1800, 1 }, { 0, 1700, 1800, -1 },
+            { 0, 1700, 1800, 0 }, { 0, 1900, 2000, 0 } }, 5 },
+        { "so do a gesture's reports, each with its phase",
+          { { 40, { TABLET_MOVE, 2000, 2100 } },
+            { 0, { TABLET_SCROLL_BEGAN, .y = 20 } },
+            { 0, { TABLET_SCROLL_CHANGED, .y = 40 } },
+            { 0, { TABLET_SCROLL_ENDED } },
+            { 40, { TABLET_MOVE, 2200, 2300 } } }, 5,
+          { { 0, 2000, 2100, 0 }, { 0, 2000, 2100, 1, 2 << 2 },
+            { 0, 2000, 2100, 2, 3 << 2 }, { 0, 2000, 2100, 0, 4 << 2 },
+            { 0, 2000, 2100, 0 }, { 0, 2200, 2300, 0 } }, 6 },
+    };
+    /* a read each 1 ms */
+    const unsigned int interval = 3, max_tds = 60, queue = 16;
+    const TabletEvent first = { TABLET_MOVE, 9, 9 };
+    TabletReport first_report = { 0, 9, 9, 0 };
+    const TabletReport last_report = { 0, 2500, 2600, 0 };
+    const unsigned int held = hold ? 4 : 1; /* reads until a plain move comes */
+    uint64_t ring, data;
+    uint32_t status;
+    uint8_t r[20];
+    unsigned int td = 0;
+    XHCITest x;
+    int i, j, k;
+
+    if (!xhci_test_supported("usb-vmapple-tablet")) {
+        return;
+    }
+
+    xhci_test_start(&x, hold ? VMAPPLE_TABLET_HOLDS :
+                               "-device usb-vmapple-tablet");
+    ring = xhci_configure_ep(&x, 3, EP_TYPE_INTR_IN, interval, sizeof(r));
+    data = xhci_alloc_page(&x);
+    for (i = 0; i < max_tds; i++) {
+        xhci_write_trb(&x, ring + 16 * i, data + 32 * i, sizeof(r),
+                       TRB_TYPE(TR_NORMAL) | TRB_TR_IOC | TRB_C);
+    }
+    /* The first read makes the tablet the pointer, and has nothing. */
+    xhci_writel(&x, x.doorbell + 4 * x.slot, 3);
+    qtest_clock_step(x.qts, ((2U << interval) + 3) * XHCI_MICROFRAME_NS);
+    g_assert_cmpuint(xhci_transfer_event(&x, &status), ==, ring);
+    qtest_memread(x.qts, data + 32 * td++, r, sizeof(r));
+    for (i = 1; i < sizeof(r); i++) {
+        g_assert_cmpuint(r[i], ==, 0);
+    }
+    g_assert_false(xhci_next_event(&x, NULL, NULL));
+    if (hold) {
+        qtest_clock_step(x.qts, (XHCI_MICROFRAME_NS << interval) * held);
+    }
+
+    for (i = 0; i < ARRAY_SIZE(cases); i++) {
+        g_test_message("%s", cases[i].what);
+        /*
+         * The waiting read takes this at once, and the next has its time. A
+         * drag goes on where the case before pressed.
+         */
+        tablet_send(&x, &first);
+        vmapple_tablet_read(&x, ring + 16 * td, data + 32 * td, &first_report);
+        td++;
+
+        for (j = 0; j < cases[i].nr_events; j++) {
+            const TabletEvent *event = &cases[i].events[j].event;
+
+            for (k = cases[i].events[j].moves; k; k--) {
+                const TabletEvent move = {
+                    TABLET_MOVE, event->x - 10 * k, event->y - 10 * k
+                };
+
+                tablet_send(&x, &move);
+            }
+            tablet_send(&x, event);
+        }
+        g_assert_false(xhci_next_event(&x, NULL, NULL));
+
+        for (j = 0; j < cases[i].nr_reports; j++) {
+            qtest_clock_step(x.qts, XHCI_MICROFRAME_NS << interval);
+            if (hold && j == cases[i].nr_reports - 1 &&
+                cases[i].events[cases[i].nr_events - 1].event.kind ==
+                TABLET_MOVE) {
+                g_assert_false(xhci_next_event(&x, NULL, NULL));
+                qtest_clock_step(x.qts, (XHCI_MICROFRAME_NS << interval) *
+                                        (held - 1));
+            }
+            vmapple_tablet_read(&x, ring + 16 * td, data + 32 * td,
+                                &cases[i].reports[j]);
+            td++;
+        }
+        first_report.buttons = cases[i].reports[j - 1].buttons;
+        /* nothing is left */
+        qtest_clock_step(x.qts, (XHCI_MICROFRAME_NS << interval) * (held + 1));
+        g_assert_false(xhci_next_event(&x, NULL, NULL));
+        g_assert_cmpuint(td, <, max_tds);
+    }
+
+    g_test_message("a full queue: its changes, and then the pointer as it is");
+    tablet_send(&x, &first);
+    vmapple_tablet_read(&x, ring + 16 * td, data + 32 * td, &first_report);
+    td++;
+    for (i = 0; i < queue + 2; i++) {
+        const TabletEvent click = {
+            i % 2 ? TABLET_RELEASE : TABLET_PRESS, 100 + i, 200 + i
+        };
+
+        tablet_send(&x, &click);
+    }
+    for (k = 40; k >= 0; k--) {
+        const TabletEvent move = {
+            TABLET_MOVE, last_report.x - 10 * k, last_report.y - 10 * k
+        };
+
+        tablet_send(&x, &move);
+    }
+    for (i = 0; i < queue; i++) {
+        const TabletReport change = { !(i % 2), 100 + i, 200 + i, 0 };
+
+        qtest_clock_step(x.qts, XHCI_MICROFRAME_NS << interval);
+        vmapple_tablet_read(&x, ring + 16 * td, data + 32 * td, &change);
+        td++;
+    }
+    qtest_clock_step(x.qts, (XHCI_MICROFRAME_NS << interval) * held);
+    vmapple_tablet_read(&x, ring + 16 * td, data + 32 * td, &last_report);
+    td++;
+    qtest_clock_step(x.qts, (XHCI_MICROFRAME_NS << interval) * (held + 1));
+    g_assert_false(xhci_next_event(&x, NULL, NULL));
+    g_assert_cmpuint(td, <, max_tds);
+
+    xhci_test_end(&x);
+}
+
+static void test_xhci_vmapple_tablet_events_between_reads(void)
+{
+    vmapple_tablet_events_between_reads(false);
+}
+
+static void test_xhci_vmapple_tablet_held_between_reads(void)
+{
+    vmapple_tablet_events_between_reads(true);
+}
+
+static void xhci_wait_migrated(QTestState *qts)
+{
+    for (;;) {
+        QDict *info = qtest_qmp_assert_success_ref(qts,
+            "{ 'execute': 'query-migrate' }");
+        const char *status = qdict_get_try_str(info, "status");
+        bool done = status && !strcmp(status, "completed");
+
+        g_assert_true(!status || strcmp(status, "failed"));
+        qobject_unref(info);
+        if (done) {
+            return;
+        }
+        g_usleep(1000);
+    }
+}
+
+/* Save the machine of xhci_test_start(), and go on with it in another QEMU. */
+static void xhci_save_and_load(XHCITest *x, const char *usb_device)
+{
+    g_autofree char *path = NULL, *uri = NULL;
+    QTestState *to;
+    int fd = g_file_open_tmp("qtest-xhci.XXXXXX", &path, NULL);
+
+    g_assert_cmpint(fd, >=, 0);
+    close(fd);
+    uri = g_strdup_printf("file:%s", path);
+    qtest_qmp_assert_success(x->qts, "{ 'execute': 'migrate',"
+                             " 'arguments': { 'uri': %s } }", uri);
+    xhci_wait_migrated(x->qts);
+    to = qtest_initf("-machine pc,pit=off -nodefaults "
+                     "-device qemu-xhci,id=xhci,addr=04.0 %s -incoming defer",
+                     usb_device);
+    qtest_qmp_assert_success(to, "{ 'execute': 'migrate-incoming',"
+                             " 'arguments': { 'uri': %s } }", uri);
+    xhci_wait_migrated(to);
+    unlink(path);
+    qtest_quit(x->qts);
+    x->qts = to;
+    x->bus->qts = to;
+}
+
+static uint64_t vmapple_tablet_reads(XHCITest *x, uint64_t data)
+{
+    uint64_t ring = xhci_configure_ep(x, 3, EP_TYPE_INTR_IN, 3, 20);
+    uint32_t status;
+    int i;
+
+    for (i = 0; i < 32; i++) {
+        xhci_write_trb(x, ring + 16 * i, data + 32 * i, 20,
+                       TRB_TYPE(TR_NORMAL) | TRB_TR_IOC | TRB_C);
+    }
+    /* The first read makes the tablet the pointer, and has nothing. */
+    xhci_writel(x, x->doorbell + 4 * x->slot, 3);
+    qtest_clock_step(x->qts, 19 * XHCI_MICROFRAME_NS);
+    g_assert_cmpuint(xhci_transfer_event(x, &status), ==, ring);
+    return ring;
+}
+
+/*
+ * As the tablet is by default, no move is held: the guest's next read has it,
+ * so 1000 moves a second are as many reports.
+ */
+static void test_xhci_vmapple_tablet_moves_at_once(void)
+{
+    const int ms = 1000 * 1000;
+    uint64_t ring, data;
+    XHCITest x;
+    int i;
+
+    if (!xhci_test_supported("usb-vmapple-tablet")) {
+        return;
+    }
+    xhci_test_start(&x, "-device usb-vmapple-tablet");
+    data = xhci_alloc_page(&x);
+    ring = vmapple_tablet_reads(&x, data);
+    for (i = 1; i < 32; i++) {
+        const TabletEvent move = { TABLET_MOVE, 100 + i, 200 + i };
+        const TabletReport at = { 0, 100 + i, 200 + i };
+
+        tablet_send(&x, &move);
+        qtest_clock_step(x.qts, ms);
+        vmapple_tablet_read(&x, ring + 16 * i, data + 32 * i, &at);
+    }
+    xhci_test_end(&x);
+}
+
+/*
+ * With move-hold-us=4000 a move of the pointer with nothing behind it is held
+ * until 4 ms after the guest's last read, and then it comes with no other
+ * input: also when the machine was stopped meanwhile, and when it was saved and
+ * loaded. A press, a release or a scroll step isn't held, and takes the move
+ * before it along. A reset drops what is held.
+ */
+static void test_xhci_vmapple_tablet_held_move(void)
+{
+    enum { RUNS, STOPPED, SAVED, RESET, CASES };
+    static const struct {
+        TabletEvent event;
+        TabletReport first, then;
+    } changes[] = {
+        /* a press is at its own place, so the move needs no report */
+        { { TABLET_PRESS, 410, 411 }, { 1, 410, 411 } },
+        { { TABLET_RELEASE, 420, 421 }, { 1, 400, 401 }, { 0, 420, 421 } },
+        { { TABLET_SCROLL_CHANGED, .y = 20 }, { 0, 400, 401 },
+          { 0, 400, 401, 1, 3 << 2 } },
+    };
+    const TabletEvent a = { TABLET_MOVE, 100, 101 };
+    const TabletEvent b = { TABLET_MOVE, 200, 201 };
+    const TabletEvent c = { TABLET_MOVE, 300, 301 };
+    const TabletEvent d = { TABLET_MOVE, 400, 401 };
+    const TabletReport at_a = { 0, 100, 101 }, at_c = { 0, 300, 301 };
+    const int ms = 1000 * 1000;
+    int how, i;
+
+    if (!xhci_test_supported("usb-vmapple-tablet")) {
+        return;
+    }
+    for (how = RUNS; how < CASES; how++) {
+        unsigned int td = 1;
+        uint64_t ring, data;
+        XHCITest x;
+
+        xhci_test_start(&x, VMAPPLE_TABLET_HOLDS);
+        data = xhci_alloc_page(&x);
+        ring = vmapple_tablet_reads(&x, data);
+        qtest_clock_step(x.qts, 10 * ms);
+
+        /* After a rest it comes at once, and the next is held. */
+        tablet_send(&x, &a);
+        vmapple_tablet_read(&x, ring + 16 * td, data + 32 * td, &at_a);
+        td++;
+        qtest_clock_step(x.qts, ms);
+        tablet_send(&x, &b);
+        qtest_clock_step(x.qts, ms);
+        tablet_send(&x, &c);
+        g_assert_false(xhci_next_event(&x, NULL, NULL));
+
+        switch (how) {
+        case RUNS:
+            qtest_clock_step(x.qts, 2 * ms - 1000);
+            g_assert_false(xhci_next_event(&x, NULL, NULL));
+            qtest_clock_step(x.qts, 1000);
+            break;
+        case STOPPED:
+            qtest_qmp_assert_success(x.qts, "{ 'execute': 'stop' }");
+            qtest_qmp_assert_success(x.qts, "{ 'execute': 'cont' }");
+            qtest_clock_step(x.qts, 2 * ms);
+            break;
+        case SAVED:
+            xhci_save_and_load(&x, VMAPPLE_TABLET_HOLDS);
+            qtest_clock_step(x.qts, 5 * ms);
+            break;
+        case RESET:
+            qtest_system_reset(x.qts);
+            qtest_clock_step(x.qts, 10 * ms);
+            /* The guest's reads are gone too: it writes none of them. */
+            for (i = td; i < 32; i++) {
+                g_assert_cmpuint(qtest_readl(x.qts, data + 32 * i), ==, 0);
+            }
+            xhci_test_end(&x);
+            continue;
+        }
+        vmapple_tablet_read(&x, ring + 16 * td, data + 32 * td, &at_c);
+        td++;
+
+        qtest_clock_step(x.qts, 10 * ms);
+        tablet_send(&x, &a);
+        vmapple_tablet_read(&x, ring + 16 * td, data + 32 * td, &at_a);
+        td++;
+        for (i = 0; i < ARRAY_SIZE(changes); i++) {
+            qtest_clock_step(x.qts, ms);
+            tablet_send(&x, &d);
+            g_assert_false(xhci_next_event(&x, NULL, NULL));
+            tablet_send(&x, &changes[i].event);
+            vmapple_tablet_next(&x, ring + 16 * td, data + 32 * td,
+                                &changes[i].first);
+            td++;
+            qtest_clock_step(x.qts, ms);
+            if (changes[i].event.kind != TABLET_PRESS) {
+                vmapple_tablet_next(&x, ring + 16 * td, data + 32 * td,
+                                    &changes[i].then);
+                td++;
+            }
+            g_assert_false(xhci_next_event(&x, NULL, NULL));
+        }
+        qtest_clock_step(x.qts, 10 * ms);
+        g_assert_false(xhci_next_event(&x, NULL, NULL));
+        xhci_test_end(&x);
+    }
+}
+
+/* Smooth scrolling without a gesture, by @value 1/256 pixel */
+static void tablet_send_distance(XHCITest *x, int64_t value)
+{
+    qtest_qmp_assert_success(x->qts,
+        "{'execute': 'input-send-event', 'arguments': {'events': ["
+        "{'type': 'scroll', 'data': {'axis': 'y', 'value': %" PRId64 ","
+        " 'phase': 'none', 'momentum': 'none'}}]}}", value);
+}
+
+/*
+ * The wheel turns and the pointer moves, faster than the guest reads, and in
+ * the middle of it a button is pressed and released. The guest is told of both,
+ * each at its own place, and of every step, on its side of them. It reads
+ * nothing meanwhile, or now and then, or nothing while it scrolls by distances
+ * whose sum is past a report's fields.
+ */
+enum { TABLET_UNREAD, TABLET_READ_SLOWLY, TABLET_FAR };
+
+static void test_xhci_vmapple_tablet_scroll_click(const void *data_)
+{
+    enum { MOVES = 60, PRESS = 20, RELEASE = 40 };
+    int how = GPOINTER_TO_INT(data_);
+    /*
+     * 1562.5 steps, 204800000 of the smooth field's units, of which 20 are
+     * past the field and take two reports; a tenth of it from the press
+     * on, so that the queue holds them all
+     */
+    const int64_t far[3] = { 8000000, 800000, 800000 };
+    /* before the press, with the button held, and after the release */
+    int64_t wheel[3] = { 0 }, smooth[3] = { 0 };
+    unsigned int td = 1, part = 0;
+    uint64_t ring, data;
+    int empty = 0;
+    XHCITest x;
+    int i;
+
+    if (!xhci_test_supported("usb-vmapple-tablet")) {
+        return;
+    }
+    xhci_test_start(&x, "-device usb-vmapple-tablet");
+    data = xhci_alloc_page(&x);
+    ring = vmapple_tablet_reads(&x, data);
+    for (i = 0; i < MOVES; i++) {
+        const TabletEvent up = { TABLET_WHEEL_UP };
+        const TabletEvent at = {
+            i == PRESS ? TABLET_PRESS :
+            i == RELEASE ? TABLET_RELEASE : TABLET_MOVE, 100 + i, 200 + i
+        };
+
+        tablet_send(&x, &at);
+        if (how == TABLET_FAR) {
+            tablet_send_distance(&x, far[(i >= PRESS) + (i >= RELEASE)]);
+        } else {
+            tablet_send(&x, &up);
+        }
+        if (how == TABLET_READ_SLOWLY && i % 5 == 4) {
+            qtest_clock_step(x.qts, 1000 * 1000);
+        }
+    }
+    while (empty < 3) {
+        uint64_t trb = qtest_readq(x.qts, x.event_ring + 16 * x.event_idx);
+        uint8_t r[20];
+
+        if (!xhci_next_event(&x, NULL, NULL)) {
+            qtest_clock_step(x.qts, 1000 * 1000);
+            empty++;
+            continue;
+        }
+        empty = 0;
+        g_assert_cmpuint(td, <, 32);
+        g_assert_cmpuint(trb, ==, ring + 16 * td);
+        qtest_memread(x.qts, data + 32 * td, r, sizeof(r));
+        td++;
+        if ((r[1] & 1) != part % 2) {
+            part++;
+            g_assert_cmpuint(part, <, 3);
+            i = part == 1 ? PRESS : RELEASE;
+            g_assert_cmpuint(lduw_le_p(&r[2]), ==, 100 + i);
+            g_assert_cmpuint(lduw_le_p(&r[4]), ==, 200 + i);
+        }
+        wheel[part] += ldsw_le_p(&r[6]);
+        smooth[part] += (int32_t)ldl_le_p(&r[10]);
+        i = lduw_le_p(&r[2]) - 100;
+    }
+    g_assert_cmpuint(part, ==, 2);
+    g_assert_cmpint(i, ==, MOVES - 1);
+    for (i = 0; i < 3; i++) {
+        /* a step is 20 pixels, or 2 lines of the smooth field */
+        g_assert_cmpint(wheel[i], ==,
+                        how == TABLET_FAR ? 20 * far[i] / 5120 : 20);
+        g_assert_cmpint(smooth[i], ==,
+                        how == TABLET_FAR ? 20 * far[i] * 256 / 10 :
+                                            20 * 2 * 65536);
+    }
     xhci_test_end(&x);
 }
 
@@ -1504,6 +2036,68 @@ static void test_xhci_kbd_report_descriptor(void)
 }
 
 /*
+ * The keyboard says what kind the user's is, its layout property, in its device
+ * version, at either USB version, and 0 without the property. A guest's driver
+ * reads it there (guest/rgfxgate/src/rgfx_keyboard.h).
+ */
+static void test_xhci_kbd_layout(void)
+{
+    static const uint8_t get_device[8] = { 0x80, 0x06, 0, 0x01, 0, 0, 0, 1 };
+    static const struct {
+        const char *args;
+        uint16_t version;
+    } cases[] = {
+        { "-device usb-kbd", 0 },
+        { "-device usb-kbd,layout=ansi", 1 },
+        { "-device usb-kbd,layout=iso", 3 },
+        { "-device usb-kbd,layout=jis", 5 },
+        { "-device usb-kbd,layout=iso,usb_version=1", 3 },
+        { "-device usb-kbd -global usb-kbd.layout=iso", 3 },
+    };
+    unsigned int i;
+
+    if (!xhci_test_supported("usb-kbd")) {
+        return;
+    }
+
+    for (i = 0; i < ARRAY_SIZE(cases); i++) {
+        BtControl control = { 0 };
+        uint8_t device[256];
+        XHCITest x;
+
+        xhci_test_start(&x, cases[i].args);
+        control.ring = qtest_readq(x.qts, x.input_ctx + 0x48) & ~0xfULL;
+        g_assert_cmpuint(xhci_control_in(&x, &control, get_device, device,
+                                         sizeof(device)), ==, 18);
+        g_assert_cmphex(lduw_le_p(&device[8]), ==, 0x0627);
+        g_assert_cmphex(lduw_le_p(&device[12]), ==, cases[i].version);
+        xhci_test_end(&x);
+    }
+}
+
+/* The socket of the service that shares the host's adapter (reims-vgpu). */
+#define BT_SERVICE_DIR "/run/reims-vgpu-bt-arbiter"
+#define BT_SERVICE     BT_SERVICE_DIR "/guests"
+
+/*
+ * Whether a test may start the Bluetooth adapter.  It links to the service at
+ * the guest's first packet, which starts the service where the host has it:
+ * the guest would then have the host's own adapter, and its address.
+ * own_run() gives the tests a /run without it.
+ */
+static bool bt_test_supported(void)
+{
+    if (!xhci_test_supported("usb-reims-bt")) {
+        return false;
+    }
+    if (!access(BT_SERVICE_DIR, F_OK)) {
+        g_test_skip("The host's own Bluetooth would answer");
+        return false;
+    }
+    return true;
+}
+
+/*
  * A Bluetooth adapter's transport (Core specification, volume 4, part B): an
  * HCI command goes in as a class request to the device or the interface, by
  * request 0 or macOS 11's and 12's 0xe0, and its Command Complete event ends
@@ -1546,7 +2140,7 @@ static void test_xhci_reims_bt(void)
     XHCITest x;
     int i;
 
-    if (!xhci_test_supported("usb-reims-bt")) {
+    if (!bt_test_supported()) {
         return;
     }
 
@@ -1624,7 +2218,7 @@ static void test_xhci_reims_bt_host_address(void)
     g_autofree char *path = NULL;
     int i;
 
-    if (!xhci_test_supported("usb-reims-bt")) {
+    if (!bt_test_supported()) {
         return;
     }
 
@@ -1689,7 +2283,7 @@ static void test_xhci_reims_bt_long_transfers(void)
     int i;
 
     QEMU_BUILD_BUG_ON((uint64_t)TRBS * TRB_BYTES <= UINT32_MAX);
-    if (!xhci_test_supported("usb-reims-bt")) {
+    if (!bt_test_supported()) {
         return;
     }
 
@@ -1739,9 +2333,6 @@ static void test_xhci_reims_bt_long_transfers(void)
 }
 
 #ifndef _WIN32
-/* The socket of the service that shares the host's adapter (reims-vgpu). */
-#define BT_SERVICE_DIR "/run/reims-vgpu-bt-arbiter"
-#define BT_SERVICE     BT_SERVICE_DIR "/guests"
 /*
  * An address a host made up for its machine (locally administered). With an
  * adapter's own, the device first asks the service whether it has that one.
@@ -1751,8 +2342,7 @@ static void test_xhci_reims_bt_long_transfers(void)
 /*
  * Listens where the service does, so that the test gives the adapter its
  * packets, in their order. -1, and the test is skipped, where the directory
- * cannot be made: it needs a /run of the test's own (unshare -Urm, then a
- * tmpfs there).
+ * cannot be made: it needs the /run of the tests' own.
  */
 static int bt_service_listen(void)
 {
@@ -1859,7 +2449,7 @@ static void test_xhci_reims_bt_data_after_events(void)
     int listener, link, i;
     XHCITest x;
 
-    if (!xhci_test_supported("usb-reims-bt")) {
+    if (!bt_test_supported()) {
         return;
     }
     listener = bt_service_listen();
@@ -1934,7 +2524,7 @@ static void test_xhci_reims_bt_reset_ends_wait(void)
     uint8_t end;
     XHCITest x;
 
-    if (!xhci_test_supported("usb-reims-bt")) {
+    if (!bt_test_supported()) {
         return;
     }
     listener = bt_service_listen();
@@ -1996,6 +2586,1120 @@ static void test_xhci_reims_bt_reset_ends_wait(void)
 }
 #endif
 
+/* Wait for an event that the host's I/O brings, not the guest's clock. */
+static void xhci_wait_event(XHCITest *x)
+{
+    int64_t end = g_get_monotonic_time() + 20 * G_USEC_PER_SEC;
+
+    while (!(qtest_readl(x->qts, x->event_ring + 16 * x->event_idx + 12) &
+             TRB_C)) {
+        g_assert_cmpint(g_get_monotonic_time(), <, end);
+        g_usleep(1000);
+    }
+}
+
+/* qtest reads its commands by the line: long ones take it long */
+#define QTEST_CHUNK (32 * KiB)
+
+static void xhci_write_mem(XHCITest *x, uint64_t addr, const uint8_t *data,
+                           size_t size)
+{
+    size_t at;
+
+    for (at = 0; at < size; at += QTEST_CHUNK) {
+        qtest_bufwrite(x->qts, addr + at, data + at,
+                       MIN(QTEST_CHUNK, size - at));
+    }
+}
+
+static void xhci_read_mem(XHCITest *x, uint64_t addr, uint8_t *data,
+                          size_t size)
+{
+    size_t at;
+
+    for (at = 0; at < size; at += QTEST_CHUNK) {
+        qtest_bufread(x->qts, addr + at, data + at,
+                      MIN(QTEST_CHUNK, size - at));
+    }
+}
+
+typedef struct XHCIRingEnd {
+    uint64_t ring;
+    unsigned int trb; /* the next to write */
+} XHCIRingEnd;
+
+/*
+ * Queue a TD of size bytes at data, each TRB of it, of up to trb_bytes, in a
+ * ring segment of its own that a Link TRB leads on from. Returns the address
+ * of its first TRB: each other is 32 bytes below the one before.
+ */
+static uint64_t xhci_queue_long_td(XHCITest *x, XHCIRingEnd *r, uint64_t data,
+                                   uint32_t size, uint32_t trb_bytes)
+{
+    unsigned int i, nr = DIV_ROUND_UP(size, trb_bytes);
+    g_autofree uint8_t *segs = g_new0(uint8_t, 32 * nr);
+    uint64_t table = guest_alloc(&x->alloc, 32 * nr);
+    uint64_t first = table + 32 * (nr - 1);
+
+    for (i = 0; i < nr; i++) {
+        uint8_t *seg = segs + 32 * (nr - 1 - i);
+        bool last = i == nr - 1;
+
+        stq_le_p(seg, data + (uint64_t)i * trb_bytes);
+        stl_le_p(seg + 8, MIN(trb_bytes, size - i * trb_bytes));
+        stl_le_p(seg + 12, TRB_TYPE(TR_NORMAL) | TRB_TR_ISP | TRB_C |
+                           (last ? TRB_TR_IOC : TRB_TR_CH));
+        stq_le_p(seg + 16, last ? r->ring + 16 * (r->trb + 1) :
+                                  first - 32 * (i + 1));
+        stl_le_p(seg + 28, TRB_TYPE(TR_LINK) | TRB_C |
+                           (last ? 0 : TRB_TR_CH));
+    }
+    xhci_write_mem(x, table, segs, 32 * nr);
+    xhci_write_trb(x, r->ring + 16 * r->trb++, first, 0,
+                   TRB_TYPE(TR_LINK) | TRB_C);
+    return first;
+}
+
+/* Bulk-Only Transport, on usb-storage's two bulk endpoints */
+#define BOT_EPID_IN     3
+#define BOT_EPID_OUT    4
+#define BOT_CBW_BYTES   31
+#define BOT_CSW_BYTES   13
+
+typedef struct Bot {
+    XHCIRingEnd in, out;
+    uint64_t block; /* the CBW's and the CSW's */
+} Bot;
+
+static void bot_start(XHCITest *x, Bot *b, const char *disk)
+{
+    static const uint8_t set_configuration[8] = { 0x00, 0x09, 1 };
+    g_autofree char *args =
+        g_strdup_printf("-drive if=none,id=disk,format=raw,file=%s "
+                        "-device usb-storage,drive=disk", disk);
+    BtControl control = { 0 };
+
+    xhci_test_start(x, args);
+    control.ring = qtest_readq(x->qts, x->input_ctx + 0x48) & ~0xfULL;
+    bt_control(x, &control, set_configuration, NULL, 0);
+    *b = (Bot) {
+        .in.ring = xhci_configure_ep(x, BOT_EPID_IN, EP_TYPE_BULK_IN, 0, 1024),
+        .out.ring = xhci_configure_ep(x, BOT_EPID_OUT, EP_TYPE_BULK_OUT, 0,
+                                      1024),
+        .block = xhci_alloc_page(x),
+    };
+}
+
+/* A TD of size bytes, in ring segments of trb_bytes, that has to succeed */
+static void bot_move(XHCITest *x, Bot *b, bool in, uint64_t data,
+                     uint32_t size, uint32_t trb_bytes)
+{
+    uint32_t status;
+
+    xhci_queue_long_td(x, in ? &b->in : &b->out, data, size, trb_bytes);
+    xhci_writel(x, x->doorbell + 4 * x->slot,
+                in ? BOT_EPID_IN : BOT_EPID_OUT);
+    xhci_wait_event(x);
+    xhci_transfer_event(x, &status);
+    g_assert_cmpuint(TRB_GET_CCODE(status), ==, CC_SUCCESS);
+    g_assert_cmpuint(TRB_GET_PARAM(status), ==, 0);
+}
+
+static void bot_fill_cbw(uint8_t cbw[BOT_CBW_BYTES], const uint8_t cdb[10],
+                         uint32_t size, bool in)
+{
+    memset(cbw, 0, BOT_CBW_BYTES);
+    memcpy(cbw, "USBC", 4);
+    stl_le_p(cbw + 8, size);
+    cbw[12] = in ? 0x80 : 0;
+    cbw[14] = 10;
+    memcpy(cbw + 15, cdb, 10);
+}
+
+/* A SCSI command, its data in one TD. Returns the CSW's status. */
+static unsigned int bot_command(XHCITest *x, Bot *b, const uint8_t cdb[10],
+                                bool in, uint64_t data, uint32_t size,
+                                uint32_t trb_bytes)
+{
+    uint8_t cbw[BOT_CBW_BYTES], csw[BOT_CSW_BYTES];
+
+    bot_fill_cbw(cbw, cdb, size, in);
+    qtest_memwrite(x->qts, b->block, cbw, sizeof(cbw));
+    bot_move(x, b, false, b->block, sizeof(cbw), sizeof(cbw));
+    if (size) {
+        bot_move(x, b, in, data, size, trb_bytes);
+    }
+    bot_move(x, b, true, b->block, sizeof(csw), sizeof(csw));
+    qtest_memread(x->qts, b->block, csw, sizeof(csw));
+    g_assert_cmpint(memcmp(csw, "USBS", 4), ==, 0);
+    g_assert_cmpuint(ldl_le_p(csw + 8), ==, 0);
+    return csw[12];
+}
+
+/*
+ * One TD over hundreds of ring segments, as macOS reads a phone's video with:
+ * a disk is written with one and read back with another. Past the 32nd Link
+ * TRB the TD used to stand on its ring for good, with no event.
+ */
+static void test_xhci_long_td(void)
+{
+    enum { SEGMENTS = 441, BYTES = 4096, SIZE = SEGMENTS * BYTES };
+    static const uint8_t test_unit_ready[10] = { 0x00 };
+    uint8_t cdb[10] = { 0 };
+    g_autofree uint8_t *sent = g_malloc(SIZE);
+    g_autofree uint8_t *got = g_malloc0(SIZE);
+    g_autofree char *disk = NULL;
+    uint64_t data;
+    XHCITest x;
+    Bot b;
+    int fd, i;
+
+    if (!xhci_test_supported("usb-storage")) {
+        return;
+    }
+
+    fd = g_file_open_tmp("usb-hcd-xhci-test-XXXXXX", &disk, NULL);
+    g_assert_cmpint(fd, >=, 0);
+    g_assert_cmpint(ftruncate(fd, SIZE), ==, 0);
+    close(fd);
+    for (i = 0; i < SIZE; i++) {
+        sent[i] = i ^ i >> 8 ^ i >> 16;
+    }
+
+    bot_start(&x, &b, disk);
+    /* the first command hears of the disk's power-on instead */
+    bot_command(&x, &b, test_unit_ready, false, 0, 0, 0);
+    g_assert_cmpuint(bot_command(&x, &b, test_unit_ready, false, 0, 0, 0), ==,
+                     0);
+    stw_be_p(cdb + 7, SIZE / 512);
+
+    data = guest_alloc(&x.alloc, SIZE);
+    xhci_write_mem(&x, data, sent, SIZE);
+    cdb[0] = 0x2a; /* WRITE(10) */
+    g_assert_cmpuint(bot_command(&x, &b, cdb, false, data, SIZE, BYTES), ==,
+                     0);
+    data = guest_alloc(&x.alloc, SIZE);
+    cdb[0] = 0x28; /* READ(10) */
+    g_assert_cmpuint(bot_command(&x, &b, cdb, true, data, SIZE, BYTES), ==, 0);
+    xhci_read_mem(&x, data, got, SIZE);
+    g_assert_cmpint(memcmp(got, sent, SIZE), ==, 0);
+    g_assert_false(xhci_next_event(&x, NULL, NULL));
+
+    xhci_test_end(&x);
+    unlink(disk);
+}
+
+/*
+ * A ring that leads nowhere, or a TD that never ends, runs nothing and holds
+ * the controller up for no one: it takes commands, and the endpoint runs once
+ * the guest puts a TD there.
+ */
+static void test_xhci_endless_ring(void)
+{
+    static const struct {
+        const char *what;
+        struct {
+            unsigned int type, to; /* a Link TRB's: a TRB of the ring */
+            uint32_t flags;
+        } trbs[2];
+    } cases[] = {
+        { "a link to itself", { { TR_LINK, 0 } } },
+        { "two links", { { TR_LINK, 1 }, { TR_LINK, 0 } } },
+        { "a TD into a link to itself",
+          { { TR_NORMAL, 0, TRB_TR_CH }, { TR_LINK, 1, TRB_TR_CH } } },
+        { "a TD into itself",
+          { { TR_NORMAL, 0, TRB_TR_CH }, { TR_LINK, 0, TRB_TR_CH } } },
+    };
+    static const uint8_t test_unit_ready[10] = { 0x00 };
+    uint8_t cbw[BOT_CBW_BYTES];
+    uint32_t status;
+    XHCITest x;
+    Bot b;
+    int i, j;
+
+    if (!xhci_test_supported("usb-storage")) {
+        return;
+    }
+
+    bot_fill_cbw(cbw, test_unit_ready, 0, false);
+    for (i = 0; i < ARRAY_SIZE(cases); i++) {
+        g_test_message("%s", cases[i].what);
+        bot_start(&x, &b, "null-co://");
+        qtest_memwrite(x.qts, b.block, cbw, sizeof(cbw));
+        for (j = ARRAY_SIZE(cases[i].trbs) - 1; j >= 0; j--) {
+            bool link = cases[i].trbs[j].type == TR_LINK;
+
+            if (!cases[i].trbs[j].type) {
+                continue;
+            }
+            xhci_write_trb(&x, b.out.ring + 16 * j,
+                           link ? b.out.ring + 16 * cases[i].trbs[j].to :
+                                  b.block,
+                           link ? 0 : sizeof(cbw),
+                           TRB_TYPE(cases[i].trbs[j].type) |
+                           cases[i].trbs[j].flags | TRB_C);
+        }
+        xhci_writel(&x, x.doorbell + 4 * x.slot, BOT_EPID_OUT);
+        g_assert_false(xhci_next_event(&x, NULL, NULL));
+        g_assert_cmphex(xhci_readl(&x, x.oper + XHCI_USBSTS) &
+                        (USBSTS_HCH | USBSTS_HCE), ==, 0);
+        xhci_command(&x, 0, TRB_TYPE(CR_NOOP));
+
+        xhci_write_trb(&x, b.out.ring, b.block, sizeof(cbw),
+                       TRB_TYPE(TR_NORMAL) | TRB_TR_IOC | TRB_C);
+        xhci_writel(&x, x.doorbell + 4 * x.slot, BOT_EPID_OUT);
+        xhci_wait_event(&x);
+        xhci_transfer_event(&x, &status);
+        g_assert_cmpuint(TRB_GET_CCODE(status), ==, CC_SUCCESS);
+        xhci_test_end(&x);
+    }
+}
+
+#ifdef CONFIG_LINUX
+/*
+ * A passed-through device's bulk transfers, against fake-libusb.c: what the
+ * host is given of a transfer larger than it can hold, and what the guest
+ * hears of it.
+ */
+#define HOST_TRB_BYTES  (64 * KiB)
+
+static char *fake_dir;
+
+static char *fake_path(const char *name)
+{
+    return g_build_filename(fake_dir, name, NULL);
+}
+
+/* The bulk transfers, and the cancels, the device was asked for */
+static char *fake_log(void)
+{
+    g_autofree char *file = fake_path("log");
+    g_autofree char *text = NULL;
+    g_auto(GStrv) lines = NULL;
+    GString *bulk = g_string_new("");
+    int i;
+
+    g_file_get_contents(file, &text, NULL, NULL);
+    lines = g_strsplit(text ?: "", "\n", -1);
+    for (i = 0; lines[i]; i++) {
+        if (g_str_has_prefix(lines[i], "bulk") ||
+            g_str_has_prefix(lines[i], "wrong") ||
+            g_str_has_prefix(lines[i], "cancel")) {
+            g_string_append_printf(bulk, "%s\n", lines[i]);
+        }
+    }
+    return g_string_free(bulk, false);
+}
+
+static void fake_await(const char *want)
+{
+    int64_t end = g_get_monotonic_time() + 20 * G_USEC_PER_SEC;
+
+    for (;;) {
+        g_autofree char *text = fake_log();
+
+        if (!strcmp(text, want)) {
+            return;
+        }
+        if (g_get_monotonic_time() > end) {
+            g_assert_cmpstr(text, ==, want);
+        }
+        g_usleep(1000);
+    }
+}
+
+/* As fake-libusb.c has it */
+static uint8_t fake_byte(uint64_t n)
+{
+    return n ^ n >> 8 ^ n >> 16;
+}
+
+/* Start with the device, whose endpoints the file `name`'s line describes. */
+static bool host_start(XHCITest *x, const char *name, const char *line)
+{
+    g_autofree char *file = NULL;
+    g_autofree char *log = NULL;
+
+    if (!g_getenv("QTEST_FAKE_LIBUSB")) {
+        g_test_skip("no stand-in for libusb");
+        return false;
+    }
+    if (!xhci_test_supported("usb-host")) {
+        return false;
+    }
+    if (!fake_dir) {
+        fake_dir = g_dir_make_tmp("usb-hcd-xhci-test-XXXXXX", NULL);
+        g_assert(fake_dir);
+        g_setenv("FAKE_LIBUSB_DIR", fake_dir, true);
+    }
+    file = fake_path(name);
+    log = fake_path("log");
+    g_assert(g_file_set_contents(file, line, -1, NULL));
+    unlink(log);
+
+    g_setenv("LD_PRELOAD", g_getenv("QTEST_FAKE_LIBUSB"), true);
+    xhci_test_start(x, "-device usb-host,id=dev,hostbus=250,hostaddr=120,"
+                       "guest-resets-all=on");
+    g_unsetenv("LD_PRELOAD");
+    return true;
+}
+
+static void host_end(XHCITest *x, const char *name)
+{
+    g_autofree char *file = fake_path(name);
+    g_autofree char *log = fake_path("log");
+
+    xhci_test_end(x);
+    unlink(file);
+    unlink(log);
+}
+
+typedef struct HostBulk {
+    XHCITest x;
+    XHCIRingEnd ring;
+    unsigned int epid;
+    uint64_t data, first;
+    uint32_t size;
+} HostBulk;
+
+/* Start with the device, and queue its transfer without the doorbell. */
+static bool host_bulk_start(HostBulk *h, const char *bulk, bool in,
+                            uint32_t size)
+{
+    if (!host_start(&h->x, "bulk", bulk)) {
+        return false;
+    }
+    h->epid = in ? 3 : 4;
+    h->size = size;
+    h->ring = (XHCIRingEnd) {
+        xhci_configure_ep(&h->x, h->epid,
+                          in ? EP_TYPE_BULK_IN : EP_TYPE_BULK_OUT, 0, 64)
+    };
+    h->data = guest_alloc(&h->x.alloc, size);
+    if (!in) {
+        g_autofree uint8_t *sent = g_malloc(size);
+        uint32_t i;
+
+        for (i = 0; i < size; i++) {
+            sent[i] = fake_byte(i);
+        }
+        xhci_write_mem(&h->x, h->data, sent, size);
+    }
+    return true;
+}
+
+static void host_bulk_run(HostBulk *h)
+{
+    xhci_writel(&h->x, h->x.doorbell + 4 * h->x.slot, h->epid);
+}
+
+/* The transfer's next event: its completion code, and the bytes it tells of */
+static unsigned int host_bulk_event(HostBulk *h, uint32_t *moved)
+{
+    uint32_t status, i;
+    uint64_t trb;
+
+    xhci_wait_event(&h->x);
+    trb = xhci_transfer_event(&h->x, &status);
+    i = (h->first - trb) / 32;
+    g_assert_cmpuint(i, <, DIV_ROUND_UP(h->size, HOST_TRB_BYTES));
+    *moved = MIN((i + 1) * HOST_TRB_BYTES, h->size) - TRB_GET_PARAM(status);
+    return TRB_GET_CCODE(status);
+}
+
+static void host_bulk_end(HostBulk *h)
+{
+    host_end(&h->x, "bulk");
+}
+
+#define MOVES_ALL "99999999999 short 0"
+
+static void test_xhci_host_long_transfers(void)
+{
+    static const struct {
+        const char *what;
+        bool in;
+        uint32_t size;
+        const char *bulk;
+        const char *want;
+        unsigned int ccode;
+        uint32_t moved;
+    } cases[] = {
+        { "more than usbfs holds, in", true, 28 * MiB + 100,
+          "16777216 " MOVES_ALL,
+          "bulk 81 4194304\nbulk 81 4194304\nbulk 81 4194304\n"
+          "bulk 81 4194304\nbulk 81 4194304\nbulk 81 4194304\n"
+          "bulk 81 4194304\nbulk 81 100\n",
+          CC_SUCCESS, 28 * MiB + 100 },
+        { "more than usbfs holds, out", false, 28 * MiB + 100,
+          "16777216 " MOVES_ALL,
+          "bulk 02 4194304\nbulk 02 4194304\nbulk 02 4194304\n"
+          "bulk 02 4194304\nbulk 02 4194304\nbulk 02 4194304\n"
+          "bulk 02 4194304\nbulk 02 100\n",
+          CC_SUCCESS, 28 * MiB + 100 },
+        { "a piece's bytes: nothing follows it", false, 4 * MiB,
+          "16777216 " MOVES_ALL, "bulk 02 4194304\n", CC_SUCCESS, 4 * MiB },
+        { "a short packet in the second piece", true, 28 * MiB,
+          "16777216 6291466 short 0",
+          "bulk 81 4194304\nbulk 81 4194304\n",
+          CC_SHORT_PACKET, 6 * MiB + 10 },
+        { "a stall in the second piece, in", true, 28 * MiB,
+          "16777216 6291466 stall 0",
+          "bulk 81 4194304\nbulk 81 4194304\n",
+          CC_STALL_ERROR, 6 * MiB + 10 },
+        { "a stall in the second piece, out", false, 28 * MiB,
+          "16777216 6291466 stall 0",
+          "bulk 02 4194304\nbulk 02 4194304\n",
+          CC_STALL_ERROR, 6 * MiB + 10 },
+        { "a host with less memory", true, 3 * MiB,
+          "1048576 " MOVES_ALL,
+          "bulk 81 3145728 refused\nbulk 81 1572864 refused\n"
+          "bulk 81 786432\nbulk 81 786432\nbulk 81 786432\nbulk 81 786432\n",
+          CC_SUCCESS, 3 * MiB },
+        { "a host with none", true, 256, "0 " MOVES_ALL,
+          "bulk 81 256 refused\nbulk 81 128 refused\nbulk 81 64 refused\n",
+          CC_USB_TRANSACTION_ERROR, 0 },
+        { "bursts of three packets", true, 9 * MiB,
+          "16777216 99999999999 short 2",
+          "bulk 81 4194240\nbulk 81 4194240\nbulk 81 1048704\n",
+          CC_SUCCESS, 9 * MiB },
+    };
+    int i;
+
+    for (i = 0; i < ARRAY_SIZE(cases); i++) {
+        g_autofree char *text = NULL;
+        uint32_t moved, at;
+        HostBulk h;
+
+        g_test_message("%s", cases[i].what);
+        if (!host_bulk_start(&h, cases[i].bulk, cases[i].in, cases[i].size)) {
+            return;
+        }
+        h.first = xhci_queue_long_td(&h.x, &h.ring, h.data, h.size,
+                                     HOST_TRB_BYTES);
+        host_bulk_run(&h);
+        g_assert_cmpuint(host_bulk_event(&h, &moved), ==, cases[i].ccode);
+        g_assert_cmpuint(moved, ==, cases[i].moved);
+        if (cases[i].ccode == CC_SHORT_PACKET) {
+            /* the TD's last TRB asks for an event too */
+            g_assert_cmpuint(host_bulk_event(&h, &moved), ==,
+                             CC_SHORT_PACKET);
+        }
+        g_assert_false(xhci_next_event(&h.x, NULL, NULL));
+        text = fake_log();
+        g_assert_cmpstr(text, ==, cases[i].want);
+
+        /* the bytes on both sides of each piece's end, and the last ones */
+        for (at = 4 * MiB; cases[i].in && cases[i].moved; at += 4 * MiB) {
+            uint32_t end = MIN(at + 128, cases[i].moved);
+            uint8_t got[256];
+            uint32_t j;
+
+            qtest_memread(h.x.qts, h.data + end - sizeof(got), got,
+                          sizeof(got));
+            for (j = 0; j < sizeof(got); j++) {
+                g_assert_cmphex(got[j], ==, fake_byte(end - sizeof(got) + j));
+            }
+            if (end == cases[i].moved) {
+                break;
+            }
+        }
+        host_bulk_end(&h);
+    }
+}
+
+/* What the guest queued behind a transfer goes after its last piece. */
+static void test_xhci_host_long_transfer_order(void)
+{
+    uint32_t moved;
+    HostBulk h;
+
+    if (!host_bulk_start(&h, "16777216 " MOVES_ALL, false, 5 * MiB + 100)) {
+        return;
+    }
+    h.first = xhci_queue_long_td(&h.x, &h.ring, h.data, 5 * MiB,
+                                 HOST_TRB_BYTES);
+    xhci_write_trb(&h.x, h.ring.ring + 16 * h.ring.trb, h.data + 5 * MiB, 100,
+                   TRB_TYPE(TR_NORMAL) | TRB_TR_IOC | TRB_C);
+    host_bulk_run(&h);
+    g_assert_cmpuint(host_bulk_event(&h, &moved), ==, CC_SUCCESS);
+    g_assert_cmpuint(moved, ==, 5 * MiB);
+    xhci_wait_event(&h.x);
+    g_assert_cmphex(xhci_transfer_event(&h.x, NULL), ==,
+                    h.ring.ring + 16 * h.ring.trb);
+    fake_await("bulk 02 4194304\nbulk 02 1048576\nbulk 02 100\n");
+    host_bulk_end(&h);
+}
+
+#define TWO_PIECES "bulk 81 4194304\nbulk 81 4194304\n"
+
+/* The guest stops the endpoint, or the device leaves, in the second piece. */
+static void test_xhci_host_long_transfer_cancel(void)
+{
+    uint32_t status, control, moved;
+    int unplug;
+    HostBulk h;
+
+    for (unplug = 0; unplug < 2; unplug++) {
+        if (!host_bulk_start(&h, "16777216 6291456 silent 0", true,
+                             28 * MiB)) {
+            return;
+        }
+        h.first = xhci_queue_long_td(&h.x, &h.ring, h.data, h.size,
+                                     HOST_TRB_BYTES);
+        host_bulk_run(&h);
+        fake_await(TWO_PIECES);
+        if (unplug) {
+            qtest_qmp_device_del(h.x.qts, "dev");
+        } else {
+            xhci_post_command(&h.x, TRB_TYPE(CR_STOP_ENDPOINT) |
+                                    (h.epid << 16) | (h.x.slot << 24));
+            g_assert_cmpuint(host_bulk_event(&h, &moved), ==, CC_STOPPED);
+            g_assert_cmpuint(moved, ==, 4 * MiB);
+            g_assert_true(xhci_next_event(&h.x, &status, &control));
+            g_assert_cmpuint(TRB_GET_TYPE(control), ==, ER_COMMAND_COMPLETE);
+            g_assert_cmpuint(TRB_GET_CCODE(status), ==, CC_SUCCESS);
+        }
+        fake_await(TWO_PIECES "cancel\n");
+        host_bulk_end(&h);
+    }
+}
+
+/*
+ * The guest resets the device just as a piece has moved: the transfer ends
+ * there, and none of it goes to the device after its reset.
+ */
+static void test_xhci_host_long_transfer_reset(void)
+{
+    uint32_t moved;
+    HostBulk h;
+
+    if (!host_bulk_start(&h, "16777216 6291456 reset 0", true, 28 * MiB)) {
+        return;
+    }
+    h.first = xhci_queue_long_td(&h.x, &h.ring, h.data, h.size,
+                                 HOST_TRB_BYTES);
+    host_bulk_run(&h);
+    fake_await(TWO_PIECES);
+    xhci_writel(&h.x, h.x.oper + XHCI_PORTSC(h.x.port),
+                PORTSC_PP | PORTSC_PR);
+    /* the port's change bit stands since its first reset: no event tells */
+    g_assert_cmpuint(host_bulk_event(&h, &moved), ==,
+                     CC_USB_TRANSACTION_ERROR);
+    g_assert_cmpuint(moved, ==, 8 * MiB);
+    fake_await(TWO_PIECES);
+    host_bulk_end(&h);
+}
+
+#define MS  (8 * XHCI_MICROFRAME_NS)
+
+/*
+ * Go on until QEMU looks for transfers that are done from `min` to `max` times
+ * in 100 ms. What a call on the device has begun ends in the host's time, not
+ * the guest's, so not each 100 ms count.
+ */
+static void await_polls(XHCITest *x, unsigned int min, unsigned int max)
+{
+    int64_t end = g_get_monotonic_time() + 20 * G_USEC_PER_SEC;
+    g_autofree char *file = fake_path("log");
+    unsigned int n;
+
+    do {
+        g_autofree char *text = NULL;
+        const char *at;
+
+        g_assert_cmpint(g_get_monotonic_time(), <, end);
+        unlink(file);
+        qtest_clock_step(x->qts, 100 * MS);
+        g_file_get_contents(file, &text, NULL, NULL);
+        for (n = 0, at = text; at && (at = strstr(at, "poll\n")); at++) {
+            n++;
+        }
+    } while (n < min || n > max);
+}
+
+/*
+ * A control request with no data. It goes to the device after the calls made
+ * on it before, the reset of its port among them.
+ */
+static void host_control(XHCITest *x, BtControl *c, const uint8_t setup[8])
+{
+    int64_t end = g_get_monotonic_time() + 20 * G_USEC_PER_SEC;
+    uint32_t status;
+
+    xhci_write_trb(x, c->ring + 16 * c->trb++, ldq_le_p(setup), 8,
+                   TRB_TYPE(TR_SETUP) | TRB_TR_IDT | TRB_C);
+    xhci_write_trb(x, c->ring + 16 * c->trb++, 0, 0, TRB_TYPE(TR_STATUS) |
+                   TRB_TR_DIR_IN | TRB_TR_IOC | TRB_C);
+    xhci_writel(x, x->doorbell + 4 * x->slot, 1);
+    while (!(qtest_readl(x->qts, x->event_ring + 16 * x->event_idx + 12) &
+             TRB_C)) {
+        g_assert_cmpint(g_get_monotonic_time(), <, end);
+        qtest_clock_step(x->qts, MS);
+        g_usleep(1000);
+    }
+    xhci_transfer_event(x, &status);
+    g_assert_cmpuint(TRB_GET_CCODE(status), ==, CC_SUCCESS);
+}
+
+/* Start with the device, its alternate setting 1 set. */
+static bool host_iso_start(XHCITest *x, BtControl *c, uint64_t *ring,
+                           const char *iso)
+{
+    static const uint8_t set_interface[8] = { 0x01, 11, 1, 0, 0, 0, 0, 0 };
+
+    if (!host_start(x, "iso", iso)) {
+        return false;
+    }
+    *c = (BtControl) { qtest_readq(x->qts, x->dev_ctx + 0x28) & ~0xfull };
+    host_control(x, c, set_interface);
+    *ring = xhci_configure_ep(x, 3, EP_TYPE_ISOCH_IN, 3, 64);
+    return true;
+}
+
+static void host_iso_queue(XHCITest *x, uint64_t trb)
+{
+    xhci_write_trb(x, trb, xhci_alloc_page(x), 64, TRB_TYPE(TR_ISOCH) |
+                   TRB_TR_SIA | TRB_TR_IOC | TRB_C);
+    xhci_writel(x, x->doorbell + 4 * x->slot, 3);
+}
+
+/*
+ * Where libusb has no file descriptors, QEMU looks for a device's
+ * isochronous transfers each millisecond while there are any, as for others,
+ * and each second once there are none. It looked each second for them alone,
+ * while what it holds of a high speed stream lasts 16 ms.
+ */
+static void test_xhci_host_iso_polled(void)
+{
+    uint32_t status;
+    uint64_t ring;
+    BtControl c;
+    XHCITest x;
+    int i;
+
+    if (!host_iso_start(&x, &c, &ring, "1000000 now")) {
+        return;
+    }
+    await_polls(&x, 0, 1);
+    for (i = 0; i < 4; i++) {
+        host_iso_queue(&x, ring + 16 * i);
+        qtest_clock_step(x.qts, 3 * MS);
+        g_assert_cmphex(xhci_transfer_event(&x, &status), ==, ring + 16 * i);
+        g_assert_cmpuint(TRB_GET_CCODE(status), ==, CC_SUCCESS);
+        g_assert_cmpuint(TRB_GET_PARAM(status), ==, 0);
+        /* the ring is empty again */
+        g_assert_true(xhci_next_event(&x, &status, NULL));
+        g_assert_cmpuint(TRB_GET_CCODE(status), ==, CC_RING_OVERRUN);
+    }
+    await_polls(&x, 0, 1);
+    host_end(&x, "iso");
+}
+
+/*
+ * It stops looking each millisecond as well after transfers whose stream the
+ * guest has ended before they are done, and after those of a device that is
+ * gone, of which no more is heard.
+ */
+static void test_xhci_host_iso_polled_end(void)
+{
+    static const uint8_t set_interface[8] = { 0x01, 11, 0, 0, 0, 0, 0, 0 };
+    uint64_t ring;
+    BtControl c;
+    XHCITest x;
+    int gone;
+
+    for (gone = 0; gone < 2; gone++) {
+        g_autofree char *let_go = NULL;
+
+        if (!host_iso_start(&x, &c, &ring, gone ? "2 held" : "999999 held")) {
+            return;
+        }
+        let_go = fake_path("let-go");
+        host_iso_queue(&x, ring);
+        if (!gone) {
+            await_polls(&x, 90, 110);
+            host_control(&x, &c, set_interface);
+            g_assert(g_file_set_contents(let_go, "", -1, NULL));
+        }
+        await_polls(&x, 0, 1);
+        unlink(let_go);
+        host_end(&x, "iso");
+    }
+}
+#endif
+
+/* The next event is a wrap's, and the only one. */
+static void xhci_one_wrap_event(XHCITest *x)
+{
+    uint32_t control;
+
+    g_assert_true(xhci_next_event(x, NULL, &control));
+    g_assert_cmpuint(TRB_GET_TYPE(control), ==, ER_MFINDEX_WRAP);
+    g_assert_false(xhci_next_event(x, NULL, NULL));
+}
+
+/*
+ * macOS numbers a frame by MFINDEX and the wrap events it has had. An index
+ * past the wrap must not be there to read before the wrap's event is: also
+ * where the guest asked for the events, and got the last, amid a microframe,
+ * after a load, and where the main loop is late. The timers of a stopped
+ * machine don't run while its clock is stepped, which makes them late.
+ */
+static void test_xhci_mfindex_wrap(void)
+{
+    enum { AGAIN, LOADED, LATE, LATER, CASES };
+    const int64_t wrap = 0x4000 * (int64_t)XHCI_MICROFRAME_NS;
+    const int64_t amid = XHCI_MICROFRAME_NS / 2;
+    int64_t now, late;
+    XHCITest x;
+    int i;
+
+    if (!xhci_test_supported("usb-kbd")) {
+        return;
+    }
+    xhci_test_start(&x, "-device usb-kbd");
+
+    xhci_writel(&x, x.oper + XHCI_USBCMD, 0);
+    xhci_writel(&x, x.oper + XHCI_USBCMD, USBCMD_RS);
+    qtest_clock_step(x.qts, amid);
+    xhci_writel(&x, x.oper + XHCI_USBCMD, USBCMD_RS | USBCMD_EWE);
+    qtest_clock_step(x.qts, wrap - amid - 1);
+    for (i = AGAIN; i < CASES; i++) {
+        g_assert_cmpuint(xhci_readl(&x, x.runtime + XHCI_MFINDEX), ==, 0x3fff);
+        g_assert_false(xhci_next_event(&x, NULL, NULL));
+        qtest_clock_step(x.qts, 1);
+        g_assert_cmpuint(xhci_readl(&x, x.runtime + XHCI_MFINDEX), ==, 0);
+        xhci_one_wrap_event(&x);
+
+        now = qtest_clock_step(x.qts, amid);
+        switch (i) {
+        case AGAIN:
+            xhci_writel(&x, x.oper + XHCI_USBCMD, USBCMD_RS | USBCMD_EWE);
+            break;
+        case LOADED:
+            xhci_save_and_load(&x, "-device usb-kbd");
+            qtest_clock_set(x.qts, now);
+            break;
+        case LATE:
+        case LATER:
+            late = (i == LATE ? 7 : 40) * XHCI_MICROFRAME_NS;
+            qtest_qmp_assert_success(x.qts, "{ 'execute': 'stop' }");
+            qtest_clock_step(x.qts, wrap - amid + late);
+            g_assert_false(xhci_next_event(&x, NULL, NULL));
+            /* below 16 for a millisecond, and then what it would be */
+            g_assert_cmpuint(xhci_readl(&x, x.runtime + XHCI_MFINDEX), ==,
+                             i == LATE ? 7 : 8);
+            xhci_one_wrap_event(&x);
+            qtest_qmp_assert_success(x.qts, "{ 'execute': 'cont' }");
+            qtest_clock_step(x.qts, 7 * XHCI_MICROFRAME_NS);
+            g_assert_cmpuint(xhci_readl(&x, x.runtime + XHCI_MFINDEX), ==,
+                             i == LATE ? 14 : 15);
+            qtest_clock_step(x.qts, XHCI_MICROFRAME_NS);
+            g_assert_cmpuint(xhci_readl(&x, x.runtime + XHCI_MFINDEX), ==,
+                             i == LATE ? 15 : 48);
+            /* the next wrap is where it would have been too */
+            qtest_clock_step(x.qts,
+                             wrap - late - 8 * XHCI_MICROFRAME_NS - 1);
+            continue;
+        }
+        qtest_clock_step(x.qts, wrap - amid - 1);
+    }
+
+    /* none for a guest that didn't ask */
+    xhci_writel(&x, x.oper + XHCI_USBCMD, USBCMD_RS);
+    qtest_clock_step(x.qts, 2 * wrap);
+    g_assert_false(xhci_next_event(&x, NULL, NULL));
+
+    xhci_test_end(&x);
+}
+
+/*
+ * A TD for a frame past a wrap is run at that frame, or at once if the frame
+ * has gone, when the main loop is 5 ms late for the wrap's event: neither those
+ * 5 ms later nor in the next window, two seconds on.
+ */
+static void test_xhci_isoch_late_wrap(void)
+{
+    const int64_t late = 40 * XHCI_MICROFRAME_NS;
+    static const unsigned int frames[] = { 10, 2 };
+    uint32_t mfindex, status, control;
+    uint64_t ring;
+    XHCITest x;
+    int i;
+
+    if (!xhci_test_supported("usb-audio")) {
+        return;
+    }
+
+    for (i = 0; i < ARRAY_SIZE(frames); i++) {
+        xhci_test_start(&x, "-audiodev none,id=snd0 "
+                            "-device usb-audio,audiodev=snd0");
+        ring = xhci_configure_ep(&x, 2, EP_TYPE_ISOCH_OUT, 0, 64);
+        xhci_writel(&x, x.oper + XHCI_USBCMD, USBCMD_RS | USBCMD_EWE);
+
+        /* to 2 frames before the wrap */
+        mfindex = xhci_readl(&x, x.runtime + XHCI_MFINDEX);
+        qtest_clock_step(x.qts, (0x4000 - 16 - mfindex) * XHCI_MICROFRAME_NS);
+        xhci_write_trb(&x, ring, xhci_alloc_page(&x), 64,
+                       TRB_TYPE(TR_ISOCH) | TRB_TR_FRAMEID(frames[i]) |
+                       TRB_TR_IOC | TRB_C);
+        xhci_writel(&x, x.doorbell + 4 * x.slot, 2);
+        g_assert_false(xhci_next_event(&x, NULL, NULL));
+
+        qtest_qmp_assert_success(x.qts, "{ 'execute': 'stop' }");
+        qtest_clock_step(x.qts, 16 * XHCI_MICROFRAME_NS + late);
+        g_assert_cmpuint(xhci_readl(&x, x.runtime + XHCI_MFINDEX), ==, 8);
+        xhci_one_wrap_event(&x);
+        qtest_qmp_assert_success(x.qts, "{ 'execute': 'cont' }");
+        if (frames[i] == 10) {
+            qtest_clock_step(x.qts, 39 * XHCI_MICROFRAME_NS);
+            g_assert_false(xhci_next_event(&x, NULL, NULL));
+        }
+        qtest_clock_step(x.qts, XHCI_MICROFRAME_NS);
+
+        /* usb-audio stalls the TD: its streaming interface is not enabled */
+        g_assert_true(xhci_next_event(&x, &status, &control));
+        g_assert_cmpuint(TRB_GET_TYPE(control), ==, ER_TRANSFER);
+        g_assert_cmpuint(TRB_GET_CCODE(status), ==, CC_STALL_ERROR);
+
+        xhci_test_end(&x);
+    }
+}
+
+/*
+ * MFINDEX, which a vCPU reads without the big lock: it counts microframes
+ * whether the controller runs or not, 14 bits of them, from 0 at a run and at
+ * a reset, and a write changes nothing. What is beside it reads as before.
+ */
+static void test_xhci_mfindex(void)
+{
+    uint32_t before;
+    XHCITest x;
+
+    if (!xhci_test_supported("usb-kbd")) {
+        return;
+    }
+    xhci_test_start(&x, "-device usb-kbd");
+
+    before = xhci_readl(&x, x.runtime + XHCI_MFINDEX);
+    qtest_clock_step(x.qts, 100 * XHCI_MICROFRAME_NS);
+    g_assert_cmpuint(xhci_readl(&x, x.runtime + XHCI_MFINDEX), ==,
+                     (before + 100) & 0x3fff);
+    xhci_writel(&x, x.runtime + XHCI_MFINDEX, 0x1234);
+    g_assert_cmpuint(xhci_readl(&x, x.runtime + XHCI_MFINDEX), ==,
+                     (before + 100) & 0x3fff);
+    qtest_clock_step(x.qts, 0x4000 * XHCI_MICROFRAME_NS);
+    g_assert_cmpuint(xhci_readl(&x, x.runtime + XHCI_MFINDEX), ==,
+                     (before + 100) & 0x3fff);
+
+    /* 64 bits at once, over the end of the register's own region */
+    g_assert_cmphex(qpci_io_readq(x.hc.dev, x.hc.bar,
+                                  x.runtime + XHCI_MFINDEX), ==,
+                    (before + 100) & 0x3fff);
+    g_assert_cmphex(xhci_readl(&x, x.runtime + XHCI_ERSTSZ), ==, 1);
+
+    /* stopped, and in a reset */
+    xhci_writel(&x, x.oper + XHCI_USBCMD, 0);
+    g_assert_true(xhci_readl(&x, x.oper + XHCI_USBSTS) & USBSTS_HCH);
+    qtest_clock_step(x.qts, 10 * XHCI_MICROFRAME_NS);
+    g_assert_cmpuint(xhci_readl(&x, x.runtime + XHCI_MFINDEX), ==,
+                     (before + 110) & 0x3fff);
+    xhci_writel(&x, x.oper + XHCI_USBCMD, USBCMD_HCRST);
+    g_assert_cmpuint(xhci_readl(&x, x.runtime + XHCI_MFINDEX), ==, 0);
+    qtest_clock_step(x.qts, 7 * XHCI_MICROFRAME_NS);
+    g_assert_cmpuint(xhci_readl(&x, x.runtime + XHCI_MFINDEX), ==, 7);
+    xhci_writel(&x, x.oper + XHCI_USBCMD, USBCMD_RS);
+    g_assert_cmpuint(xhci_readl(&x, x.runtime + XHCI_MFINDEX), ==, 0);
+
+    xhci_test_end(&x);
+}
+
+/*
+ * A firmware whose one vCPU reads MFINDEX for good. Where an index is below the
+ * last, it looks for the next wrap's event in the event ring.
+ */
+static const uint8_t mfindex_reader[] = {
+    0xfa, /* cli */
+    0x2e, 0x66, 0x0f, 0x01, 0x16, 0x4f, 0x00, /* lgdtl %cs:gdtr */
+    0x0f, 0x20, 0xc0, /* mov %cr0, %eax */
+    0x0c, 0x01, /* or $1, %al */
+    0x0f, 0x22, 0xc0, /* mov %eax, %cr0 */
+    0x66, 0xea, 0x18, 0x00, 0x0f, 0x00, 0x08, 0x00, /* ljmpl $8, $flat */
+    0xb8, 0x10, 0x00, 0x00, 0x00, /* flat: mov $16, %eax */
+    0x8e, 0xd8, /* mov %eax, %ds */
+    0xbf, 0x00, 0x80, 0x00, 0x00, /* mov $words, %edi */
+    0x8b, 0x37, /* mov (%edi), %esi */
+    0x8b, 0x5f, 0x04, /* mov 4(%edi), %ebx */
+    0x31, 0xd2, /* xor %edx, %edx */
+    0x8b, 0x06, /* next: mov (%esi), %eax */
+    0xff, 0x47, 0x08, /* incl 8(%edi) */
+    0x3b, 0x47, 0x14, /* cmp 20(%edi), %eax */
+    0x76, 0x03, /* jbe 1f */
+    0x89, 0x47, 0x14, /* mov %eax, 20(%edi) */
+    0x39, 0xd0, /* 1: cmp %edx, %eax */
+    0x73, 0x0f, /* jae 3f */
+    0xf6, 0x43, 0x0c, 0x01, /* testb $TRB_C, 12(%ebx) */
+    0x75, 0x03, /* jnz 2f */
+    0xff, 0x47, 0x10, /* incl 16(%edi) */
+    0xff, 0x47, 0x0c, /* 2: incl 12(%edi) */
+    0x83, 0xc3, 0x10, /* add $16, %ebx */
+    0x89, 0xc2, /* 3: mov %eax, %edx */
+    0xeb, 0xdc, /* jmp next */
+    0x17, 0x00, /* gdtr: .word 23 */
+    0x58, 0x00, 0x0f, 0x00, /* .long gdt */
+    0x0f, 0x1f, 0x00,
+    /*
+     * gdt: none, code, data. Both are marked as accessed: a CPU under KVM
+     * would try for good to mark them in the ROM.
+     */
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0xff, 0xff, 0, 0, 0, 0x9b, 0xcf, 0,
+    0xff, 0xff, 0, 0, 0, 0x93, 0xcf, 0,
+};
+
+#define READER_WORDS    0x8000
+#define READER_MFINDEX  (READER_WORDS + 0)
+#define READER_EVENT    (READER_WORDS + 4)
+#define READER_READS    (READER_WORDS + 8)
+#define READER_WRAPS    (READER_WORDS + 12)
+#define READER_NO_EVENT (READER_WORDS + 16)
+#define READER_LARGEST  (READER_WORDS + 20)
+
+/* The machine of xhci_test_init(), stopped, with that firmware. */
+static bool xhci_reader_init(XHCITest *x)
+{
+    g_autofree uint8_t *rom = g_malloc0(64 * KiB);
+    g_autofree char *path = NULL, *args = NULL;
+    static const uint8_t reset[] = { 0xea, 0, 0, 0, 0xf0 }; /* ljmp */
+    int fd;
+
+    if (!xhci_test_supported("usb-kbd")) {
+        return false;
+    }
+    if (!qtest_has_accel("tcg") && !qtest_has_accel("kvm")) {
+        g_test_skip("No accelerator that runs a vCPU");
+        return false;
+    }
+    memcpy(rom, mfindex_reader, sizeof(mfindex_reader));
+    memcpy(rom + 64 * KiB - 16, reset, sizeof(reset));
+    fd = g_file_open_tmp("qtest-xhci.XXXXXX", &path, NULL);
+    g_assert_cmpint(fd, >=, 0);
+    g_assert_cmpint(write(fd, rom, 64 * KiB), ==, 64 * KiB);
+    close(fd);
+
+    args = g_strdup_printf("-device usb-kbd -accel kvm -accel tcg -S -bios %s",
+                           path);
+    xhci_test_init(x, args);
+    unlink(path);
+    qtest_memset(x->qts, READER_WORDS, 0, 24);
+    qtest_writel(x->qts, READER_MFINDEX,
+                 x->hc.bar.addr + x->runtime + XHCI_MFINDEX);
+    qtest_writel(x->qts, READER_EVENT, x->event_ring + 16 * x->event_idx);
+    return true;
+}
+
+/*
+ * A vCPU that reads MFINDEX without the big lock, and more often than the main
+ * loop looks at its timers, sees no wrap before the wrap's event: also where
+ * the machine is stopped and goes on all the while.
+ */
+static void test_xhci_mfindex_wrap_vcpu(void)
+{
+    XHCITest x;
+    int i;
+
+    if (!xhci_reader_init(&x)) {
+        return;
+    }
+    xhci_writel(&x, x.oper + XHCI_USBCMD, 0);
+    xhci_writel(&x, x.oper + XHCI_USBCMD, USBCMD_RS | USBCMD_EWE);
+    for (i = 0; qtest_readl(x.qts, READER_WRAPS) < 3; i++) {
+        g_assert_cmpint(i, <, 60 * 1000);
+        qtest_qmp_assert_success(x.qts, "{ 'execute': 'cont' }");
+        g_usleep(1000);
+        if (i % 2) {
+            qtest_qmp_assert_success(x.qts, "{ 'execute': 'stop' }");
+        }
+    }
+    g_assert_cmpuint(qtest_readl(x.qts, READER_NO_EVENT), ==, 0);
+    g_assert_cmpuint(qtest_readl(x.qts, READER_LARGEST), ==, 0x3fff);
+    g_test_message("%u reads", qtest_readl(x.qts, READER_READS));
+
+    xhci_test_end(&x);
+}
+
+/*
+ * The controller is reset and run again, 5000 times, while a vCPU reads
+ * MFINDEX. Each time it counts from 0, so no read gives a second or more: one
+ * that took the time the count began for later than the present would.
+ */
+static void test_xhci_mfindex_reset_vcpu(void)
+{
+    XHCITest x;
+    int64_t start;
+    int i;
+
+    if (!xhci_reader_init(&x)) {
+        return;
+    }
+    xhci_writel(&x, x.oper + XHCI_USBCMD, 0);
+    xhci_writel(&x, x.oper + XHCI_USBCMD, USBCMD_RS | USBCMD_EWE);
+    qtest_qmp_assert_success(x.qts, "{ 'execute': 'cont' }");
+    start = g_get_monotonic_time();
+    for (i = 0; i < 5000; i++) {
+        xhci_writel(&x, x.oper + XHCI_USBCMD, USBCMD_HCRST);
+        xhci_writel(&x, x.oper + XHCI_USBCMD, USBCMD_RS | USBCMD_EWE);
+        if (g_get_monotonic_time() - start > 900 * 1000) {
+            break; /* a host this late would count a second by itself */
+        }
+        start = g_get_monotonic_time();
+    }
+    qtest_qmp_assert_success(x.qts, "{ 'execute': 'stop' }");
+    g_assert_cmpuint(qtest_readl(x.qts, READER_READS), >, 0);
+    if (i == 5000) {
+        g_assert_cmpuint(qtest_readl(x.qts, READER_LARGEST), <, 0x2000);
+    }
+
+    xhci_test_end(&x);
+}
+
+#ifdef CONFIG_LINUX
+static bool write_proc(const char *path, const char *text)
+{
+    int fd = open(path, O_WRONLY);
+    bool ok = fd >= 0 && write(fd, text, strlen(text)) == strlen(text);
+
+    if (fd >= 0) {
+        close(fd);
+    }
+    return ok;
+}
+
+/*
+ * An empty /run of the tests' own, in namespaces for the user and the mounts,
+ * which take no privilege.  No test then reaches a service of the host's
+ * there, and a test can stand in for one.  A host that allows no such
+ * namespaces keeps its /run.  The kernel gives one to a process of a single
+ * thread alone, so this runs before the constructor that starts RCU's.
+ */
+static void __attribute__((constructor(101))) own_run(void)
+{
+    g_autofree char *uid = g_strdup_printf("%u %u 1", getuid(), getuid());
+    g_autofree char *gid = g_strdup_printf("%u %u 1", getgid(), getgid());
+
+    if (unshare(CLONE_NEWUSER | CLONE_NEWNS) < 0 ||
+        !write_proc("/proc/self/setgroups", "deny") ||
+        !write_proc("/proc/self/uid_map", uid) ||
+        !write_proc("/proc/self/gid_map", gid) ||
+        mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) < 0 ||
+        mount("tmpfs", "/run", "tmpfs", MS_NOSUID | MS_NODEV, NULL) < 0) {
+        g_printerr("# The tests have no /run of their own: %s\n",
+                   strerror(errno));
+    }
+}
+#endif
+
 int main(int argc, char **argv)
 {
     int ret;
@@ -2012,6 +3716,11 @@ int main(int argc, char **argv)
     }
     qtest_add_func("/xhci/pci/address-device/dcbaa-read-error",
                    test_xhci_address_device_dcbaa_read_error);
+    qtest_add_func("/xhci/pci/mfindex", test_xhci_mfindex);
+    qtest_add_func("/xhci/pci/mfindex-wrap", test_xhci_mfindex_wrap);
+    qtest_add_func("/xhci/pci/mfindex-wrap/vcpu", test_xhci_mfindex_wrap_vcpu);
+    qtest_add_func("/xhci/pci/mfindex-reset/vcpu",
+                   test_xhci_mfindex_reset_vcpu);
     qtest_add_func("/xhci/pci/isoch/mfindex-32bit",
                    test_xhci_isoch_mfindex_32bit);
     qtest_add_func("/xhci/pci/intr/mfindex-32bit",
@@ -2022,6 +3731,7 @@ int main(int argc, char **argv)
                    test_xhci_isoch_underrun_once);
     qtest_add_func("/xhci/pci/isoch/late-frame-id",
                    test_xhci_isoch_late_frame_id);
+    qtest_add_func("/xhci/pci/isoch/late-wrap", test_xhci_isoch_late_wrap);
     qtest_add_func("/xhci/pci/stopped-ep-wakeup",
                    test_xhci_stopped_ep_wakeup);
     qtest_add_func("/xhci/pci/bei", test_xhci_bei);
@@ -2032,8 +3742,26 @@ int main(int argc, char **argv)
                    test_xhci_command_completion_fields);
     qtest_add_func("/xhci/pci/tablet/events-between-reads",
                    test_xhci_tablet_events_between_reads);
+    qtest_add_func("/xhci/pci/vmapple-tablet/events-between-reads",
+                   test_xhci_vmapple_tablet_events_between_reads);
+    qtest_add_func("/xhci/pci/vmapple-tablet/held-between-reads",
+                   test_xhci_vmapple_tablet_held_between_reads);
+    qtest_add_func("/xhci/pci/vmapple-tablet/moves-at-once",
+                   test_xhci_vmapple_tablet_moves_at_once);
+    qtest_add_func("/xhci/pci/vmapple-tablet/held-move",
+                   test_xhci_vmapple_tablet_held_move);
+    qtest_add_data_func("/xhci/pci/vmapple-tablet/scroll-click/unread",
+                        GINT_TO_POINTER(TABLET_UNREAD),
+                        test_xhci_vmapple_tablet_scroll_click);
+    qtest_add_data_func("/xhci/pci/vmapple-tablet/scroll-click/read-slowly",
+                        GINT_TO_POINTER(TABLET_READ_SLOWLY),
+                        test_xhci_vmapple_tablet_scroll_click);
+    qtest_add_data_func("/xhci/pci/vmapple-tablet/scroll-click/far",
+                        GINT_TO_POINTER(TABLET_FAR),
+                        test_xhci_vmapple_tablet_scroll_click);
     qtest_add_func("/xhci/pci/kbd/report-descriptor",
                    test_xhci_kbd_report_descriptor);
+    qtest_add_func("/xhci/pci/kbd/layout", test_xhci_kbd_layout);
     qtest_add_func("/xhci/pci/reims-bt", test_xhci_reims_bt);
     qtest_add_func("/xhci/pci/reims-bt/host-address",
                    test_xhci_reims_bt_host_address);
@@ -2046,11 +3774,32 @@ int main(int argc, char **argv)
                    test_xhci_reims_bt_reset_ends_wait);
 #endif
 
+    qtest_add_func("/xhci/pci/long-td", test_xhci_long_td);
+    qtest_add_func("/xhci/pci/endless-ring", test_xhci_endless_ring);
+#ifdef CONFIG_LINUX
+    qtest_add_func("/xhci/pci/usb-host/long-transfers",
+                   test_xhci_host_long_transfers);
+    qtest_add_func("/xhci/pci/usb-host/long-transfer-order",
+                   test_xhci_host_long_transfer_order);
+    qtest_add_func("/xhci/pci/usb-host/long-transfer-cancel",
+                   test_xhci_host_long_transfer_cancel);
+    qtest_add_func("/xhci/pci/usb-host/long-transfer-reset",
+                   test_xhci_host_long_transfer_reset);
+    qtest_add_func("/xhci/pci/usb-host/iso-polled", test_xhci_host_iso_polled);
+    qtest_add_func("/xhci/pci/usb-host/iso-polled-end",
+                   test_xhci_host_iso_polled_end);
+#endif
+
     qtest_start("-device nec-usb-xhci,id=xhci"
                 " -drive id=drive0,if=none,file=null-co://,"
                 "file.read-zeroes=on,format=raw");
     ret = g_test_run();
     qtest_end();
+#ifdef CONFIG_LINUX
+    if (fake_dir) {
+        g_rmdir(fake_dir);
+    }
+#endif
 
     return ret;
 }

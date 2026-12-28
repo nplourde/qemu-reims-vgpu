@@ -1439,30 +1439,6 @@ static void aarch64_cpu_set_aarch64(Object *obj, bool value, Error **errp)
     }
 }
 
-unsigned int gt_cntfrq_period_ns(ARMCPU *cpu)
-{
-    /*
-     * The exact approach to calculating guest ticks is:
-     *
-     *     muldiv64(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), cpu->gt_cntfrq_hz,
-     *              NANOSECONDS_PER_SECOND);
-     *
-     * We don't do that. Rather we intentionally use integer division
-     * truncation below and in the caller for the conversion of host monotonic
-     * time to guest ticks to provide the exact inverse for the semantics of
-     * the QEMUTimer scale factor. QEMUTimer's scale facter is an integer, so
-     * it loses precision when representing frequencies where
-     * `(NANOSECONDS_PER_SECOND % cpu->gt_cntfrq) > 0` holds. Failing to
-     * provide an exact inverse leads to scheduling timers with negative
-     * periods, which in turn leads to sticky behaviour in the guest.
-     *
-     * Finally, CNTFRQ is effectively capped at 1GHz to ensure our scale factor
-     * cannot become zero.
-     */
-    return NANOSECONDS_PER_SECOND > cpu->gt_cntfrq_hz ?
-      NANOSECONDS_PER_SECOND / cpu->gt_cntfrq_hz : 1;
-}
-
 static void arm_cpu_propagate_feature_implications(ARMCPU *cpu)
 {
     CPUARMState *env = &cpu->env;
@@ -1957,9 +1933,11 @@ static void arm_cpu_realizefn(DeviceState *dev, Error **errp)
             cpu->gt_cntfrq_hz = GTIMER_DEFAULT_HZ;
         }
     }
+    cpu->gt_rate = gt_ratio(cpu->gt_cntfrq_hz);
 #ifndef CONFIG_USER_ONLY
     {
-        uint64_t scale = gt_cntfrq_period_ns(cpu);
+        /* In the clock's own unit: gt_timer_mod() gives them their counts */
+        int scale = SCALE_NS;
 
         cpu->gt_timer[GTIMER_PHYS] = timer_new(QEMU_CLOCK_VIRTUAL, scale,
                                                arm_gt_ptimer_cb, cpu);
@@ -2244,6 +2222,13 @@ static void arm_cpu_realizefn(DeviceState *dev, Error **errp)
 
     if (!cpu->has_el2) {
         unset_feature(env, ARM_FEATURE_EL2);
+    }
+
+    /* The calls pauth-null leaves out also make PAuth's traps to EL2 and EL3 */
+    if (cpu->pauth_null && (arm_feature(env, ARM_FEATURE_EL2) ||
+                            arm_feature(env, ARM_FEATURE_EL3))) {
+        error_setg(errp, "cannot enable pauth-null on a CPU with EL2 or EL3");
+        return;
     }
 
     if (!cpu->has_pmu) {

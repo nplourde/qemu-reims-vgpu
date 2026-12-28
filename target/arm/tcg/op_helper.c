@@ -18,6 +18,8 @@
  */
 #include "qemu/osdep.h"
 #include "qemu/main-loop.h"
+#include "qemu/timer.h"
+#include "qemu/bswap.h"
 #include "cpu.h"
 #include "exec/target_page.h"
 #include "helper.h"
@@ -452,15 +454,11 @@ void HELPER(wfit)(CPUARMState *env, uint32_t rd)
     if (uadd64_overflow(cntval, timeout - cntvct, &nexttick)) {
         nexttick = UINT64_MAX;
     }
-    if (nexttick > INT64_MAX / gt_cntfrq_period_ns(cpu)) {
-        /*
-         * If the timeout is too long for the signed 64-bit range
-         * of a QEMUTimer, let it expire early.
-         */
-        timer_mod_ns(cpu->wfxt_timer, INT64_MAX);
-    } else {
-        timer_mod(cpu->wfxt_timer, nexttick);
-    }
+    /*
+     * If the timeout is too long for the signed 64-bit range
+     * of a QEMUTimer, it expires early.
+     */
+    gt_timer_mod(cpu, cpu->wfxt_timer, nexttick);
     qatomic_set(&env->halt_reason, HALT_WFI);
     cs->exception_index = EXCP_HLT;
     cs->halted = 1;
@@ -491,7 +489,6 @@ void HELPER(sev)(CPUARMState *env)
  */
 static int64_t gt_recalc_one_evt(CPUARMState *env, uint32_t control, uint64_t offset)
 {
-    ARMCPU *cpu = env_archcpu(env);
     bool evnten = FIELD_EX32(control, CNTxCTL, EVNTEN);
 
     if (evnten) {
@@ -527,11 +524,7 @@ static int64_t gt_recalc_one_evt(CPUARMState *env, uint32_t control, uint64_t of
         if (uadd64_overflow(next_tick, offset, &abstick)) {
             abstick = UINT64_MAX;
         }
-        if (abstick > INT64_MAX / gt_cntfrq_period_ns(cpu)) {
-            return INT64_MAX;
-        } else {
-            return abstick;
-        }
+        return MIN(abstick, INT64_MAX);
     }
 
     return -1;
@@ -571,6 +564,66 @@ static int64_t gt_calc_next_event_stream(CPUARMState *env)
     }
 
     return next_time;
+}
+#endif
+
+#ifndef CONFIG_USER_ONLY
+/* The longest a WFE watches: about a period of macOS's and Linux's streams. */
+#define WFE_WATCH_NS 2000
+
+/*
+ * Wait until the location the last load-exclusive read holds another value.
+ *
+ * A guest's lock waits with a load-exclusive and a WFE in a loop, and the
+ * store that frees the lock wakes it. Nothing here sees that store, so look
+ * for it. A WFE may end for any reason, so a value that changed and changed
+ * back, a location that is no plain RAM and the end of the time are all right,
+ * and the guest reads its lock again. An interrupt, or another vCPU that asks
+ * for this one, ends the wait too.
+ */
+static void watch_exclusive(CPUARMState *env)
+{
+    CPUState *cs = env_cpu(env);
+    int size = env->exclusive_size;
+    int64_t end;
+    void *host;
+
+    /* A size of an earlier load, AArch32's among them, is safe in one page. */
+    if (!size || -(env->exclusive_addr | TARGET_PAGE_MASK) < size ||
+        probe_access_flags(env, env->exclusive_addr, size, MMU_DATA_LOAD,
+                           arm_env_mmu_index(env), true, &host, 0)) {
+        return;
+    }
+    end = get_clock() + WFE_WATCH_NS;
+    do {
+        for (int i = 0; i < 16; i++) {
+            uint64_t val;
+
+            barrier();
+            switch (size) {
+            case 1:
+                val = ldub_p(host);
+                break;
+            case 2:
+                val = lduw_he_p(host);
+                break;
+            case 4:
+                val = (uint32_t)ldl_he_p(host);
+                break;
+            default:
+                val = ldq_he_p(host);
+                break;
+            }
+            if (val != env->exclusive_val || cpu_loop_exit_requested(cs)) {
+                return;
+            }
+#if defined(__x86_64__) || defined(__i386__)
+            __builtin_ia32_pause();
+#elif defined(__aarch64__)
+            asm volatile("isb");
+#endif
+        }
+    } while (get_clock() < end);
 }
 #endif
 
@@ -618,10 +671,11 @@ void HELPER(wfe)(CPUARMState *env, uint32_t insn_len)
      * global monitor and not doing so would potentially trigger
      * deadlocks in WFE enabled locking code. However as WFE is a hint
      * instruction the architecture allows for the PE to leave
-     * low-power state for any reason. QEMU chooses to treat being in
-     * an exclusive region as such and return directly.
+     * low-power state for any reason. QEMU watches the location for a
+     * moment and returns.
      */
     if (env->exclusive_addr != -1) {
+        watch_exclusive(env);
         return;
     }
 
@@ -629,7 +683,7 @@ void HELPER(wfe)(CPUARMState *env, uint32_t insn_len)
     if (cpu->wfxt_timer) {
         int64_t next_event = gt_calc_next_event_stream(env);
         if (next_event > 0) {
-            timer_mod(cpu->wfxt_timer, next_event);
+            gt_timer_mod(cpu, cpu->wfxt_timer, next_event);
         }
     }
 
@@ -695,10 +749,11 @@ void HELPER(wfet)(CPUARMState *env, uint32_t rd)
      * global monitor and not doing so would potentially trigger
      * deadlocks in WFE enabled locking code. However as WFE is a hint
      * instruction the architecture allows for the PE to leave
-     * low-power state for any reason. QEMU chooses to treat being in
-     * an exclusive region as such and return directly.
+     * low-power state for any reason. QEMU watches the location for a
+     * moment and returns.
      */
     if (env->exclusive_addr != -1) {
+        watch_exclusive(env);
         return;
     }
 
@@ -713,20 +768,12 @@ void HELPER(wfet)(CPUARMState *env, uint32_t rd)
     if (uadd64_overflow(cntval, timeout - cntvct, &nexttick)) {
         nexttick = UINT64_MAX;
     }
-    if (nexttick > INT64_MAX / gt_cntfrq_period_ns(cpu)) {
-        nexttick = INT64_MAX;
-    }
 
     next_event = gt_calc_next_event_stream(env);
     if (next_event > 0 && next_event < nexttick) {
-        timer_mod(cpu->wfxt_timer, next_event);
-    } else {
-        if (nexttick == INT64_MAX) {
-            timer_mod_ns(cpu->wfxt_timer, INT64_MAX);
-        } else {
-            timer_mod(cpu->wfxt_timer, nexttick);
-        }
+        nexttick = next_event;
     }
+    gt_timer_mod(cpu, cpu->wfxt_timer, nexttick);
 
     qatomic_set(&env->halt_reason, HALT_WFE);
     cs->exception_index = EXCP_HLT;

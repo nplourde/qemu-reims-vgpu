@@ -33,6 +33,7 @@
 #endif
 #include "hw/virtio/virtio-bus.h"
 #include "migration/qemu-file-types.h"
+#include "hw/block/read-ahead.h"
 #include "hw/virtio/iothread-vq-mapping.h"
 #include "hw/virtio/virtio-access.h"
 #include "hw/virtio/virtio-blk-common.h"
@@ -1095,6 +1096,9 @@ static int virtio_blk_handle_request(VirtIOBlockReq *req, MultiReqBuffer *mrb)
                          is_write ? BLOCK_ACCT_WRITE : BLOCK_ACCT_READ);
         if (is_write) {
             virtio_blk_order_req(req);
+        } else {
+            read_ahead_note(s->read_ahead, req->sector_num * BDRV_SECTOR_SIZE,
+                            req->qiov.size);
         }
 
         /* merge would exceed maximum number of requests or IO direction
@@ -1927,6 +1931,11 @@ static void virtio_blk_ioeventfd_stop_vq_bh(void *opaque)
     virtio_queue_host_notifier_read(host_notifier);
 }
 
+/* Context: BH in IOThread */
+static void virtio_blk_nothing_bh(void *opaque)
+{
+}
+
 /* Context: BQL held */
 static void virtio_blk_stop_ioeventfd(VirtIODevice *vdev)
 {
@@ -1985,6 +1994,16 @@ static void virtio_blk_stop_ioeventfd(VirtIODevice *vdev)
 
     /* Wait for virtio_blk_dma_restart_bh() and in flight I/O to complete */
     blk_drain(s->conf.conf.blk);
+
+    /*
+     * A request is counted as complete before its interrupt is raised: that is
+     * put off until the IOThread is through with the batch. Wait for it, as
+     * nobody listens to the guest notifiers any more once they are cleaned up,
+     * and the guest would wait for that request forever.
+     */
+    for (i = 0; i < nvqs; i++) {
+        aio_wait_bh_oneshot(s->vq_aio_context[i], virtio_blk_nothing_bh, NULL);
+    }
 
     /*
      * Try to switch bs back to the QEMU main loop. If other users keep the
@@ -2161,6 +2180,11 @@ static void virtio_blk_device_realize(DeviceState *dev, Error **errp)
                          conf->conf.lcyls,
                          conf->conf.lheads,
                          conf->conf.lsecs);
+
+    if (conf->read_ahead) {
+        s->read_ahead = read_ahead_new(s->blk, conf->read_ahead,
+                                       conf->x_read_ahead_seconds);
+    }
 }
 
 static void virtio_blk_device_unrealize(DeviceState *dev)
@@ -2170,6 +2194,8 @@ static void virtio_blk_device_unrealize(DeviceState *dev)
     VirtIOBlkConf *conf = &s->conf;
     unsigned i;
 
+    read_ahead_free(s->read_ahead);
+    s->read_ahead = NULL;
     blk_drain(s->blk);
     del_boot_device_lchs(dev, "/disk@0,0");
     virtio_blk_vq_aio_context_cleanup(s);
@@ -2210,6 +2236,10 @@ static const Property virtio_blk_properties[] = {
     DEFINE_PROP_STRING("serial", VirtIOBlock, conf.serial),
     DEFINE_PROP_BIT64("config-wce", VirtIOBlock, host_features,
                       VIRTIO_BLK_F_CONFIG_WCE, true),
+    /* The file with what the guest's starts read: see read-ahead.h */
+    DEFINE_PROP_STRING("read-ahead", VirtIOBlock, conf.read_ahead),
+    DEFINE_PROP_UINT32("x-read-ahead-seconds", VirtIOBlock,
+                       conf.x_read_ahead_seconds, 60),
     DEFINE_PROP_BIT("request-merging", VirtIOBlock, conf.request_merging, 0,
                     true),
     DEFINE_PROP_UINT16("num-queues", VirtIOBlock, conf.num_queues,

@@ -2653,6 +2653,41 @@ static void whpx_inject_exceptions(CPUState* cpu)
     }
 }
 
+/*
+ * Says why a vCPU left the guest for good. The number alone stands first, as
+ * the log's readers look for it.
+ */
+static void whpx_report_unexpected_exit(CPUState *cpu,
+                                        const WHV_RUN_VP_EXIT_CONTEXT *exit)
+{
+    const char *why;
+
+    switch (exit->ExitReason) {
+    case WHvRunVpExitReasonNone:
+        why = "no reason given";
+        break;
+    case WHvRunVpExitReasonUnrecoverableException:
+        why = "unrecoverable exception: a fault the guest had no working "
+              "handler for, as a triple fault";
+        break;
+    case WHvRunVpExitReasonInvalidVpRegisterValue:
+        why = "invalid register value";
+        break;
+    case WHvRunVpExitReasonUnsupportedFeature:
+        error_report("WHPX: Unexpected VP exit code %d (unsupported feature: "
+                     "code %d, parameter 0x%" PRIx64 "), vCPU %d",
+                     exit->ExitReason, (int)exit->UnsupportedFeature.FeatureCode,
+                     (uint64_t)exit->UnsupportedFeature.FeatureParameter,
+                     cpu->cpu_index);
+        return;
+    default:
+        why = "a reason QEMU does not know";
+        break;
+    }
+    error_report("WHPX: Unexpected VP exit code %d (%s), vCPU %d",
+                 exit->ExitReason, why, cpu->cpu_index);
+}
+
 int whpx_vcpu_run(CPUState *cpu)
 {
     HRESULT hr;
@@ -3139,10 +3174,14 @@ int whpx_vcpu_run(CPUState *cpu)
         case WHvRunVpExitReasonInvalidVpRegisterValue:
         case WHvRunVpExitReasonUnsupportedFeature:
         default:
-            error_report("WHPX: Unexpected VP exit code %d",
-                         vcpu->exit_ctx.ExitReason);
+            whpx_report_unexpected_exit(cpu, &vcpu->exit_ctx);
             whpx_get_registers(cpu, WHPX_LEVEL_FULL_STATE);
             bql_lock();
+            /*
+             * As KVM does of a vCPU it cannot run on: where the guest was, and
+             * in what mode.
+             */
+            x86_cpu_dump_state(cpu, stderr, CPU_DUMP_CODE);
             vm_stop(RUN_STATE_INTERNAL_ERROR);
             bql_unlock();
             break;
@@ -3191,6 +3230,13 @@ static void whpx_cpu_update_state(void *opaque, bool running, RunState state)
 
     if (running) {
         env->tsc_valid = false;
+    } else if (state == RUN_STATE_IO_ERROR && env_cpu(env) == first_cpu &&
+               whp_dispatch.WHvSuspendPartitionTime) {
+        /*
+         * A disk of the VM's does not answer, or is full, and the guest counts
+         * the time of a disk's command. Its time goes on with its first vCPU.
+         */
+        whp_dispatch.WHvSuspendPartitionTime(whpx_global.partition);
     }
 }
 
@@ -3285,6 +3331,9 @@ int whpx_init_vcpu(CPUState *cpu)
     cpu->accel = vcpu;
     max_vcpu_index = max(max_vcpu_index, cpu->cpu_index);
     qemu_add_vm_change_state_handler(whpx_cpu_update_state, env);
+    if (whp_dispatch.WHvSuspendPartitionTime) {
+        vm_clocks_stop();
+    }
 
     env->emu_mmio_buf = g_new(char, 4096);
     /* Initialize XSAVE buffer page-aligned */

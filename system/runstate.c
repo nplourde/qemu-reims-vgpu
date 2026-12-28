@@ -104,6 +104,7 @@ static const RunStateTransition runstate_transitions_def[] = {
     { RUN_STATE_INTERNAL_ERROR, RUN_STATE_PRELAUNCH },
 
     { RUN_STATE_IO_ERROR, RUN_STATE_RUNNING },
+    { RUN_STATE_IO_ERROR, RUN_STATE_PAUSED },
     { RUN_STATE_IO_ERROR, RUN_STATE_FINISH_MIGRATE },
     { RUN_STATE_IO_ERROR, RUN_STATE_PRELAUNCH },
 
@@ -425,7 +426,17 @@ bool vm_get_suspended(void)
     return vm_was_suspended;
 }
 
-static int do_vm_stop(RunState state, bool send_stop)
+/* The VM stands still until a disk answers (vm_wait_begin()). */
+static bool vm_waiting;
+/*
+ * QEMU stopped it meanwhile for work of its own, such as a save. The VM does
+ * not run before that ends, and vm_resume() then has it run.
+ */
+static bool vm_wait_cut;
+static bool vm_clocks_do_stop;
+static bool vm_clocks_do_hold;
+
+static int vm_halt(RunState state, bool send_stop)
 {
     int ret = 0;
     RunState oldstate = runstate_get();
@@ -442,7 +453,80 @@ static int do_vm_stop(RunState state, bool send_stop)
             qapi_event_send_stop();
         }
     }
+    return ret;
+}
 
+void vm_clocks_stop(void)
+{
+    vm_clocks_do_stop = true;
+}
+
+void vm_clocks_hold(void)
+{
+    vm_clocks_do_hold = true;
+}
+
+bool vm_clocks_held(void)
+{
+    return vm_clocks_do_hold;
+}
+
+bool vm_waits(void)
+{
+    return vm_waiting;
+}
+
+bool vm_wait_begin(void)
+{
+    if (!runstate_is_running() || !(vm_clocks_do_stop || qtest_enabled())) {
+        return false;
+    }
+    /* Before the handlers, some of which ask why */
+    vm_waiting = true;
+    vm_halt(RUN_STATE_IO_ERROR, true);
+    return true;
+}
+
+void vm_wait_end(void)
+{
+    if (vm_waiting) {
+        vm_start();
+    }
+}
+
+/* Whoever stops a VM that waits has it stay so when the disk answers. */
+static void vm_wait_cut_short(RunState state)
+{
+    if (state == RUN_STATE_PAUSED) {
+        vm_wait_cut = false;
+        if (vm_waiting && runstate_check(RUN_STATE_IO_ERROR)) {
+            runstate_set(state);
+        }
+    } else if (vm_waiting) {
+        vm_wait_cut = true;
+    }
+    vm_waiting = false;
+}
+
+static NotifierList settle_notifiers =
+    NOTIFIER_LIST_INITIALIZER(settle_notifiers);
+
+void vm_add_settle_notifier(Notifier *notifier)
+{
+    notifier_list_add(&settle_notifiers, notifier);
+}
+
+/* @to_save: whether the VM's state is saved after this */
+static int do_vm_stop(RunState state, bool send_stop, bool to_save)
+{
+    int ret;
+
+    vm_wait_cut_short(state);
+    ret = vm_halt(state, send_stop);
+
+    if (to_save) {
+        notifier_list_notify(&settle_notifiers, NULL);
+    }
     bdrv_drain_all();
     /*
      * Even if vm_state_notify() return failure,
@@ -453,16 +537,6 @@ static int do_vm_stop(RunState state, bool send_stop)
 
     return ret;
 }
-
-/*
- * Special vm_stop() variant for terminating the process.  Historically clients
- * did not expect a QMP STOP event and so we need to retain compatibility.
- */
-int vm_shutdown(void)
-{
-    return do_vm_stop(RUN_STATE_SHUTDOWN, false);
-}
-
 
 int vm_stop(RunState state)
 {
@@ -477,7 +551,7 @@ int vm_stop(RunState state)
         return 0;
     }
 
-    return do_vm_stop(state, true);
+    return do_vm_stop(state, true, state == RUN_STATE_SAVE_VM);
 }
 
 /**
@@ -514,6 +588,9 @@ int vm_prepare_start(bool step_pending)
      */
     accel_pre_resume(MACHINE(qdev_get_machine()), step_pending);
 
+    vm_waiting = false;
+    vm_wait_cut = false;
+
     /* We are sending this now, but the CPUs will be resumed shortly later */
     qapi_event_send_resume();
 
@@ -533,7 +610,8 @@ void vm_start(void)
 
 void vm_resume(RunState state)
 {
-    if (runstate_is_live(state)) {
+    if (runstate_is_live(state) ||
+        (state == RUN_STATE_IO_ERROR && vm_wait_cut)) {
         vm_start();
     } else {
         runstate_set(state);
@@ -547,11 +625,14 @@ void vm_resume(RunState state)
 int vm_stop_force_state(RunState state)
 {
     if (runstate_is_live(runstate_get())) {
-        return vm_stop(state);
+        return do_vm_stop(state, true, true);
     } else {
         int ret;
+
+        vm_wait_cut_short(state);
         runstate_set(state);
 
+        notifier_list_notify(&settle_notifiers, NULL);
         bdrv_drain_all();
         /*
          * Make sure to return an error if the flush in a previous vm_stop()
@@ -566,6 +647,8 @@ int vm_stop_force_state(RunState state)
 static ShutdownCause reset_requested;
 static ShutdownCause shutdown_requested;
 static int shutdown_exit_code = EXIT_SUCCESS;
+/* What asked for the shutdown under way */
+static ShutdownCause shutdown_cause;
 static int shutdown_signal;
 static bool force_shutdown;
 static pid_t shutdown_pid;
@@ -868,6 +951,16 @@ void qemu_system_guest_pvshutdown(void)
 
 void qemu_system_reset_request(ShutdownCause reason)
 {
+    /*
+     * A guest that restarts by itself, as macOS does after its kernel panics,
+     * leaves no other sign of it in the log, nor of who asked. One line for
+     * each reset, whichever vCPU asks for it again before it is done.
+     */
+    if (reason != SHUTDOWN_CAUSE_SUBSYSTEM_RESET &&
+        !qatomic_read(&reset_requested) && !qatomic_read(&shutdown_requested)) {
+        info_report("VM reset asked for: %s", ShutdownCause_str(reason));
+    }
+
     if (reboot_action == REBOOT_ACTION_SHUTDOWN &&
         reason != SHUTDOWN_CAUSE_SUBSYSTEM_RESET) {
         shutdown_requested = reason;
@@ -988,6 +1081,7 @@ static void qemu_system_powerdown(void)
 
 static void qemu_system_shutdown(ShutdownCause cause)
 {
+    shutdown_cause = cause;
     qapi_event_send_shutdown(shutdown_caused_by_guest(cause), cause);
     notifier_list_notify(&shutdown_notifiers, &cause);
 }
@@ -1154,6 +1248,22 @@ int qemu_main_loop(void)
         pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
     }
 #endif
+#ifdef CONFIG_WIN32
+    /*
+     * reims-vgpu: Windows leaves a thread that woke behind the running ones
+     * of its priority for as long as their turn lasts, up to 50 ms beside
+     * threads that work in bursts on every processor, and the audio timer,
+     * due every 10 ms, and the devices' callbacks run here. One step up, the
+     * main loop runs as it wakes. It asks once the machine is made; the
+     * threads QEMU makes start at the normal priority whatever their
+     * creator's.
+     */
+    if (GetThreadPriority(GetCurrentThread()) < THREAD_PRIORITY_ABOVE_NORMAL &&
+        !SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL)) {
+        warn_report("Windows refused the main loop a higher priority "
+                    "(error %lu)", (unsigned long)GetLastError());
+    }
+#endif
 
     while (!main_loop_should_exit(&status)) {
         main_loop_wait(false);
@@ -1219,6 +1329,59 @@ void qemu_init_subsystems(void)
     socket_init();
 }
 
+
+/*
+ * QEMU's end waits for the disks' requests, and a disk that does not answer
+ * would hold it for as long. So a VM that stands still for its disk gets this
+ * long, and one whose window the person closed, which cuts the VM's power, as
+ * long as the VM would have run plus that.
+ */
+#define END_WAITS_MS        (10 * 1000)
+#define END_CLOSED_MS       (35 * 1000)
+
+typedef struct EndWatch {
+    QemuThread thread;
+    QemuSemaphore over;
+    int ms;
+} EndWatch;
+
+static void *end_watch(void *opaque)
+{
+    EndWatch *w = opaque;
+
+    if (qemu_sem_timedwait(&w->over, w->ms) < 0) {
+        error_report("the host's disk has not answered for %d s: QEMU ends "
+                     "without it, as if the VM's power were cut", w->ms / 1000);
+        _exit(shutdown_exit_code);
+    }
+    return NULL;
+}
+
+/*
+ * Special vm_stop() variant for terminating the process.  Historically clients
+ * did not expect a QMP STOP event and so we need to retain compatibility.
+ */
+int vm_shutdown(void)
+{
+    EndWatch w = {
+        .ms = vm_waiting ? END_WAITS_MS :
+              shutdown_cause == SHUTDOWN_CAUSE_HOST_UI ? END_CLOSED_MS : 0,
+    };
+    int ret;
+
+    if (w.ms) {
+        qemu_sem_init(&w.over, 0);
+        qemu_thread_create(&w.thread, "end-watch", end_watch, &w,
+                           QEMU_THREAD_JOINABLE);
+    }
+    ret = do_vm_stop(RUN_STATE_SHUTDOWN, false, false);
+    if (w.ms) {
+        qemu_sem_post(&w.over);
+        qemu_thread_join(&w.thread);
+        qemu_sem_destroy(&w.over);
+    }
+    return ret;
+}
 
 void qemu_cleanup(int status)
 {

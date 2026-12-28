@@ -212,6 +212,7 @@
 #include "system/block-backend.h"
 #include "system/hostmem.h"
 #include "system/runstate.h"
+#include "hw/block/read-ahead.h"
 #include "hw/pci/msix.h"
 #include "hw/pci/pcie_sriov.h"
 #include "system/spdm-socket.h"
@@ -329,6 +330,7 @@ static const uint32_t nvme_cse_iocs_zoned_default[256] = {
 
 static void nvme_process_sq(void *opaque);
 static void nvme_ctrl_reset(NvmeCtrl *n, NvmeResetType rst);
+static void nvme_settle_notify(Notifier *notifier, void *data);
 static uint64_t nvme_mmio_read(void *opaque, hwaddr addr, unsigned size);
 static void nvme_mmio_write(void *opaque, hwaddr addr, uint64_t data,
                             unsigned size);
@@ -1690,9 +1692,77 @@ static void nvme_post_cqes_at_once(NvmeCQueue *cq)
 
 static void nvme_unorder_write(NvmeRequest *req);
 
+/*
+ * A guest gives a disk's command some time, and may take its disk for broken
+ * after it: macOS panics after 43 seconds. So where the host does not answer a
+ * command for this long, the VM stands still, the guest's clocks with it, until
+ * no command has waited longer.
+ */
+#define NVME_STALL_NS (25 * NANOSECONDS_PER_SECOND)
+
+/* When the I/O command that waits longest came, by the guest's clock */
+static int64_t nvme_oldest_ns(NvmeCtrl *n)
+{
+    int64_t oldest = INT64_MAX;
+
+    for (int i = 1; i < n->num_queues; i++) {
+        NvmeRequest *req = n->sq[i] ? QTAILQ_FIRST(&n->sq[i]->out_req_list) :
+                                      NULL;
+
+        /* One that failed waits for the VM's resume (nvme_run_held()). */
+        while (req && req->held) {
+            req = QTAILQ_NEXT(req, entry);
+        }
+        if (req) {
+            oldest = MIN(oldest, req->start_ns);
+        }
+    }
+    return oldest;
+}
+
+static void nvme_stall_check(void *opaque)
+{
+    NvmeCtrl *n = opaque;
+    int64_t oldest = nvme_oldest_ns(n);
+
+    if (oldest == INT64_MAX) {
+        return;
+    }
+    if (qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - oldest < NVME_STALL_NS) {
+        timer_mod_ns(n->stall_timer, oldest + NVME_STALL_NS);
+        return;
+    }
+    n->stalled = vm_wait_begin();
+    trace_pci_nvme_stall(n->stalled);
+}
+
+/* The VM's stop also stops the clock, which a timer of its must not wait for. */
+static void nvme_stall_timer(void *opaque)
+{
+    NvmeCtrl *n = opaque;
+
+    qemu_bh_schedule(n->stall_bh);
+}
+
+static void nvme_stall_over(void *opaque)
+{
+    NvmeCtrl *n = opaque;
+    int64_t oldest = nvme_oldest_ns(n);
+
+    if (!n->stalled ||
+        (oldest != INT64_MAX &&
+         qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - oldest >= NVME_STALL_NS)) {
+        return;
+    }
+    n->stalled = false;
+    trace_pci_nvme_stall(false);
+    vm_wait_end();
+}
+
 static void nvme_enqueue_req_completion(NvmeCQueue *cq, NvmeRequest *req)
 {
     NvmeSQueue *sq = req->sq;
+    NvmeCtrl *n = sq->ctrl;
     bool at_once;
 
     assert(cq->cqid == req->sq->cqid);
@@ -1725,6 +1795,9 @@ static void nvme_enqueue_req_completion(NvmeCQueue *cq, NvmeRequest *req)
     }
 
     nvme_unorder_write(req);
+    if (n->stalled) {
+        qemu_bh_schedule(n->stall_over_bh);
+    }
 
     /* A flush that waited for this write may have posted both answers. */
     if (at_once && !QTAILQ_EMPTY(&cq->req_list)) {
@@ -2792,6 +2865,16 @@ out:
     nvme_enqueue_req_completion(nvme_cq(req), req);
 }
 
+/*
+ * How long a deallocation goes on to its next piece: a range, or the part of
+ * one up to the next multiple of NVME_DSM_PIECE. A guest gives a command some
+ * time, as macOS 43 seconds before it panics, and on a slow drive each of up to
+ * 256 ranges of up to 2 GiB can take a good part of that. What is left stays as
+ * it is, which a deallocation, a hint, may do.
+ */
+#define NVME_DSM_MOST_NS (10 * NANOSECONDS_PER_SECOND)
+#define NVME_DSM_PIECE   (256 * MiB)
+
 typedef struct NvmeDSMAIOCB {
     BlockAIOCB common;
     BlockAIOCB *aiocb;
@@ -2801,6 +2884,10 @@ typedef struct NvmeDSMAIOCB {
     NvmeDsmRange *range;
     unsigned int nr;
     unsigned int idx;
+    uint32_t into;      /* the blocks of the range at idx that are done */
+    uint64_t slba;      /* the piece that is under way */
+    uint32_t nlb;
+    int64_t start_ns;
 } NvmeDSMAIOCB;
 
 static void nvme_dsm_cancel(BlockAIOCB *aiocb)
@@ -2835,17 +2922,12 @@ static void nvme_dsm_md_cb(void *opaque, int ret)
     NvmeDSMAIOCB *iocb = opaque;
     NvmeRequest *req = iocb->req;
     NvmeNamespace *ns = req->ns;
-    NvmeDsmRange *range;
-    uint64_t slba;
-    uint32_t nlb;
+    uint64_t slba = iocb->slba;
+    uint32_t nlb = iocb->nlb;
 
     if (ret < 0 || iocb->ret < 0 || !ns->lbaf.ms) {
         goto done;
     }
-
-    range = &iocb->range[iocb->idx - 1];
-    slba = le64_to_cpu(range->slba);
-    nlb = le32_to_cpu(range->nlb);
 
     /*
      * Check that all block were discarded (zeroed); otherwise we do not zero
@@ -2880,6 +2962,7 @@ static void nvme_dsm_cb(void *opaque, int ret)
     NvmeDsmRange *range;
     uint64_t slba;
     uint32_t nlb;
+    int64_t offset;
 
     if (iocb->ret < 0) {
         goto done;
@@ -2892,26 +2975,47 @@ next:
     if (iocb->idx == iocb->nr) {
         goto done;
     }
+    /* A VM that stops waits for the piece under way, and no more. */
+    if (qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - iocb->start_ns >=
+        NVME_DSM_MOST_NS || !runstate_is_live(runstate_get())) {
+        trace_pci_nvme_dsm_cut_short(nvme_cid(req), iocb->nr - iocb->idx);
+        goto done;
+    }
 
-    range = &iocb->range[iocb->idx++];
+    range = &iocb->range[iocb->idx];
     slba = le64_to_cpu(range->slba);
     nlb = le32_to_cpu(range->nlb);
 
-    trace_pci_nvme_dsm_deallocate(slba, nlb);
+    if (!iocb->into) {
+        trace_pci_nvme_dsm_deallocate(slba, nlb);
 
-    if (nlb > n->dmrsl) {
-        trace_pci_nvme_dsm_single_range_limit_exceeded(nlb, n->dmrsl);
-        goto next;
+        if (nlb > n->dmrsl) {
+            trace_pci_nvme_dsm_single_range_limit_exceeded(nlb, n->dmrsl);
+            iocb->idx++;
+            goto next;
+        }
+
+        if (nvme_check_bounds(ns, slba, nlb)) {
+            trace_pci_nvme_err_invalid_lba_range(slba, nlb,
+                                                 ns->id_ns.nsze);
+            iocb->idx++;
+            goto next;
+        }
     }
 
-    if (nvme_check_bounds(ns, slba, nlb)) {
-        trace_pci_nvme_err_invalid_lba_range(slba, nlb,
-                                             ns->id_ns.nsze);
-        goto next;
+    iocb->slba = slba + iocb->into;
+    offset = nvme_l2b(ns, iocb->slba);
+    iocb->nlb = MIN(nlb - iocb->into,
+                    (QEMU_ALIGN_DOWN(offset, NVME_DSM_PIECE) + NVME_DSM_PIECE -
+                     offset) >> ns->lbaf.ds);
+    iocb->into += iocb->nlb;
+    if (iocb->into == nlb) {
+        iocb->into = 0;
+        iocb->idx++;
     }
 
-    iocb->aiocb = blk_aio_pdiscard(ns->blkconf.blk, nvme_l2b(ns, slba),
-                                   nvme_l2b(ns, nlb),
+    iocb->aiocb = blk_aio_pdiscard(ns->blkconf.blk, offset,
+                                   nvme_l2b(ns, iocb->nlb),
                                    nvme_dsm_md_cb, iocb);
     return;
 
@@ -2941,6 +3045,8 @@ static uint16_t nvme_dsm(NvmeCtrl *n, NvmeRequest *req)
         iocb->range = g_new(NvmeDsmRange, nr);
         iocb->nr = nr;
         iocb->idx = 0;
+        iocb->into = 0;
+        iocb->start_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 
         status = nvme_h2c(n, (uint8_t *)iocb->range, sizeof(NvmeDsmRange) * nr,
                           req);
@@ -4115,6 +4221,9 @@ static uint16_t nvme_read(NvmeCtrl *n, NvmeRequest *req)
         }
     }
 
+    data_offset = nvme_l2b(ns, slba);
+    read_ahead_note(ns->read_ahead, data_offset, data_size);
+
     if (NVME_ID_NS_DPS_TYPE(ns->id_ns.dps)) {
         return nvme_dif_rw(n, req);
     }
@@ -4123,8 +4232,6 @@ static uint16_t nvme_read(NvmeCtrl *n, NvmeRequest *req)
     if (status) {
         goto invalid;
     }
-
-    data_offset = nvme_l2b(ns, slba);
 
     block_acct_start(blk_get_stats(blk), &req->acct, data_size,
                      BLOCK_ACCT_READ);
@@ -5206,6 +5313,8 @@ static void nvme_run_held(void *opaque, bool running, RunState state)
     if (!running) {
         return;
     }
+    n->stalled = false;
+    timer_mod_ns(n->stall_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
 
     /*
      * A save cancels the queues' bottom halves (nvme_ctrl_pre_save()), and a VM
@@ -8587,6 +8696,15 @@ static void nvme_process_sq(void *opaque)
      */
     assert(bql_locked());
 
+    /*
+     * A stopped VM's memory may be saved already, and a command from now on
+     * would change it. The resume takes the command, here or where the VM is
+     * loaded (nvme_run_held()).
+     */
+    if (!runstate_is_live(runstate_get())) {
+        return;
+    }
+
     if (n->dbbuf_enabled) {
         nvme_update_sq_tail(sq);
     }
@@ -8634,6 +8752,12 @@ static void nvme_process_sq(void *opaque)
 
         if (sq->sqid && atomic) {
             req->atomic_write = cmd_is_atomic;
+        }
+        if (sq->sqid) {
+            req->start_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+            if (!timer_pending(n->stall_timer)) {
+                timer_mod_ns(n->stall_timer, req->start_ns + NVME_STALL_NS);
+            }
         }
 
         status = sq->sqid ? nvme_io_cmd(n, req) :
@@ -8729,6 +8853,10 @@ static void nvme_ctrl_reset(NvmeCtrl *n, NvmeResetType rst)
         if (n->cq[i] != NULL) {
             nvme_free_cq(n->cq[i], n);
         }
+    }
+
+    if (n->stalled) {
+        qemu_bh_schedule(n->stall_over_bh);
     }
 
     while (!QTAILQ_EMPTY(&n->aer_queue)) {
@@ -9582,6 +9710,9 @@ static void nvme_init_state(NvmeCtrl *n)
     n->cq = g_new0(NvmeCQueue *, n->num_queues);
     n->noted_cqs = bitmap_new(n->num_queues);
     n->noted_bh = qemu_bh_new(nvme_take_noted, n);
+    n->stall_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, nvme_stall_timer, n);
+    n->stall_bh = qemu_bh_new(nvme_stall_check, n);
+    n->stall_over_bh = qemu_bh_new(nvme_stall_over, n);
     n->temperature = NVME_TEMPERATURE;
     n->features.temp_thresh_hi = NVME_TEMPERATURE_WARNING;
     n->starttime_ms = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL);
@@ -10368,6 +10499,12 @@ static void nvme_realize(PCIDevice *pci_dev, Error **errp)
 
     n->held_rerun = qdev_add_vm_change_state_handler(dev, nvme_run_held,
                                                      NULL, n);
+    n->settle.notify = nvme_settle_notify;
+    vm_add_settle_notifier(&n->settle);
+
+    if (n->namespace.blkconf.blk) {
+        nvme_ns_read_ahead(&n->namespace);
+    }
 }
 
 static void nvme_exit(PCIDevice *pci_dev)
@@ -10379,8 +10516,10 @@ static void nvme_exit(PCIDevice *pci_dev)
     if (n->held_rerun) {
         qemu_del_vm_change_state_handler(n->held_rerun);
         n->held_rerun = NULL;
+        notifier_remove(&n->settle);
     }
 
+    nvme_ns_read_ahead_end(&n->namespace);
     nvme_ctrl_reset(n, NVME_RESET_FUNCTION);
 
     for (i = 1; i <= NVME_MAX_NAMESPACES; i++) {
@@ -10401,6 +10540,9 @@ static void nvme_exit(PCIDevice *pci_dev)
     }
 
     qemu_bh_delete(n->noted_bh);
+    timer_free(n->stall_timer);
+    qemu_bh_delete(n->stall_bh);
+    qemu_bh_delete(n->stall_over_bh);
     g_free(n->noted_cqs);
     g_free(n->cq);
     /* A vCPU may still ring a doorbell, whose bottom half finds no queue. */
@@ -10480,6 +10622,7 @@ static const Property nvme_props[] = {
     DEFINE_PROP_UINT16("atomic.awun", NvmeCtrl, params.atomic_awun, 0),
     DEFINE_PROP_UINT16("atomic.awupf", NvmeCtrl, params.atomic_awupf, 0),
     DEFINE_PROP_BOOL("ocp", NvmeCtrl, params.ocp, false),
+    DEFINE_NVME_READ_AHEAD_PROPERTIES(NvmeCtrl, namespace.params),
 };
 
 static void nvme_get_smart_warning(Object *obj, Visitor *v, const char *name,
@@ -10929,6 +11072,52 @@ static bool nvme_ctrl_is_busy(NvmeCtrl *n)
     return false;
 }
 
+/*
+ * Finishes the commands under way, and writes their answers to the guest's
+ * memory. The stop of a VM that is to be saved does this
+ * (vm_add_settle_notifier()): the memory is saved before nvme_ctrl_pre_save()
+ * runs, and the disk handed over, after which it takes no write.
+ *
+ * A drain finishes only the requests that the drives have by then. What follows
+ * one of those starts after it: the flush that waited for a write, or the next
+ * part of a format. Each is waited for, as a write that is half done cannot be
+ * saved, but for a trim, which ends after the piece under way. A command that
+ * its drive's error holds, and a flush that waits for it, finish only once the
+ * VM runs again, so nothing waits for them: nvme_ctrl_pre_save() refuses the
+ * save.
+ */
+static void nvme_settle(NvmeCtrl *n)
+{
+    int i;
+
+    /* The completion queues' heads, as far as the guest rang them */
+    qemu_flush_coalesced_mmio_buffer();
+
+    while (nvme_ctrl_is_busy(n) && !nvme_ctrl_has_held(n)) {
+        for (i = 1; i <= NVME_MAX_NAMESPACES; i++) {
+            NvmeNamespace *ns = nvme_ns(n, i);
+
+            if (ns) {
+                trace_pci_nvme_settle_drain(n, i);
+                nvme_ns_drain(ns);
+            }
+        }
+        aio_poll(qemu_get_aio_context(), false);
+    }
+
+    for (i = 0; i < n->num_queues; i++) {
+        /* This empties the list unless the queue is full. */
+        if (n->cq[i] && !QTAILQ_EMPTY(&n->cq[i]->req_list)) {
+            nvme_post_cqes_at_once(n->cq[i]);
+        }
+    }
+}
+
+static void nvme_settle_notify(Notifier *notifier, void *data)
+{
+    nvme_settle(container_of(notifier, NvmeCtrl, settle));
+}
+
 static bool nvme_ctrl_pre_save(void *opaque, Error **errp)
 {
     NvmeCtrl *n = opaque;
@@ -10942,8 +11131,8 @@ static bool nvme_ctrl_pre_save(void *opaque, Error **errp)
      */
     assert(bql_locked());
 
-    /* The completion queues' heads, as far as the guest rang them */
-    qemu_flush_coalesced_mmio_buffer();
+    /* The stop has done this, and no command came after it. */
+    nvme_settle(n);
 
     /*
      * Cancel all SQ processing BHs. The vCPUs are stopped, and a tail one rang
@@ -10961,28 +11150,6 @@ static bool nvme_ctrl_pre_save(void *opaque, Error **errp)
         }
         qemu_bh_cancel(sq->bh);
     }
-
-    /* drain all IO */
-    for (i = 1; i <= NVME_MAX_NAMESPACES; i++) {
-        NvmeNamespace *ns;
-
-        ns = nvme_ns(n, i);
-        if (!ns) {
-            continue;
-        }
-
-        trace_pci_nvme_pre_save_ns_drain(n, i);
-        nvme_ns_drain(ns);
-    }
-
-    /*
-     * A drain finishes only the requests that the drives have by then. What
-     * follows one of those starts after it: the flush that waited for a write,
-     * or the next range of a trim. A held command, and a flush that waits for
-     * it, finish only once the VM runs again.
-     */
-    AIO_WAIT_WHILE_UNLOCKED(NULL, nvme_ctrl_is_busy(n) &&
-                                  !nvme_ctrl_has_held(n));
 
     if (nvme_ctrl_has_held(n)) {
         error_setg(errp, "an NVMe command waits for the VM's resume "
